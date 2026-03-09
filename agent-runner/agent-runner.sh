@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ---------------------------------------------------------------------------
+# Generic cloud-agent runner
+# Reads .cloud-agent.yml from the repo root for setup and test commands.
+# ---------------------------------------------------------------------------
+
+RUN_ID=${RUN_ID:-$(date +%s)}
+REPO_URL=${REPO_URL:?REPO_URL is required}
+REPO_BRANCH=${REPO_BRANCH:-develop}
+TEST_SUITE=${TEST_SUITE:-all}
+S3_BUCKET=${S3_BUCKET:?S3_BUCKET is required}
+RESULT_QUEUE_URL=${RESULT_QUEUE_URL:-}
+AWS_REGION=${AWS_REGION:-us-east-1}
+WORK_ROOT=${WORK_ROOT:-/opt/cloud-agent}
+
+RUN_DIR="${WORK_ROOT}/${RUN_ID}"
+REPO_DIR="${RUN_DIR}/repo"
+ARTIFACTS_DIR="${RUN_DIR}/artifacts"
+VIDEO_DIR="${ARTIFACTS_DIR}/video"
+SCREENSHOTS_DIR="${ARTIFACTS_DIR}/screenshots"
+LOGS_DIR="${ARTIFACTS_DIR}/logs"
+METADATA_FILE="${ARTIFACTS_DIR}/metadata.json"
+RESULTS_FILE="${ARTIFACTS_DIR}/results.json"
+LOG_FILE="${LOGS_DIR}/agent-runner.log"
+
+XVFB_PID=""
+FFMPEG_PID=""
+START_EPOCH=$(date +%s)
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+mkdir -p "$VIDEO_DIR" "$SCREENSHOTS_DIR" "$LOGS_DIR"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+# ---------------------------------------------------------------------------
+# IMDS helpers
+# ---------------------------------------------------------------------------
+
+get_imds_token() {
+  curl -fsSL -X PUT 'http://169.254.169.254/latest/api/token' \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' || true
+}
+
+instance_metadata() {
+  local path="$1"
+  local token
+
+  token=$(get_imds_token)
+  if [ -n "$token" ]; then
+    curl -fsSL -H "X-aws-ec2-metadata-token: $token" \
+      "http://169.254.169.254/latest/meta-data/${path}" || true
+    return
+  fi
+
+  curl -fsSL "http://169.254.169.254/latest/meta-data/${path}" || true
+}
+
+# ---------------------------------------------------------------------------
+# Repo
+# ---------------------------------------------------------------------------
+
+clone_repo() {
+  rm -rf "$REPO_DIR"
+  git clone --branch "$REPO_BRANCH" --depth 1 "$REPO_URL" "$REPO_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# Config — reads .cloud-agent.yml via yq
+# ---------------------------------------------------------------------------
+
+CONFIG_FILE=""
+
+read_config() {
+  CONFIG_FILE="${REPO_DIR}/.cloud-agent.yml"
+
+  if [ ! -f "$CONFIG_FILE" ]; then
+    echo "ERROR: .cloud-agent.yml not found in repo root"
+    exit 1
+  fi
+
+  SETUP_CMD=$(yq -r '.setup // ""' "$CONFIG_FILE")
+
+  # Try suite-specific command first, fall back to generic .test
+  TEST_CMD=$(yq -r ".suites.\"${TEST_SUITE}\" // .test // \"\"" "$CONFIG_FILE")
+
+  if [ -z "$TEST_CMD" ]; then
+    echo "ERROR: No test command found in .cloud-agent.yml (checked .suites.${TEST_SUITE} and .test)"
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Screen recording (Xvfb + ffmpeg — always)
+# ---------------------------------------------------------------------------
+
+start_recording() {
+  export DISPLAY=:99
+  Xvfb :99 -screen 0 1280x720x24 >"${LOGS_DIR}/xvfb.log" 2>&1 &
+  XVFB_PID=$!
+
+  ffmpeg -y -video_size 1280x720 -framerate 15 -f x11grab -i :99 \
+    -codec:v libx264 -preset ultrafast \
+    "${VIDEO_DIR}/test-recording.mp4" >"${LOGS_DIR}/ffmpeg.log" 2>&1 &
+  FFMPEG_PID=$!
+}
+
+stop_recording() {
+  stop_process "$FFMPEG_PID" INT
+  stop_process "$XVFB_PID" TERM
+}
+
+# ---------------------------------------------------------------------------
+# Setup & test execution
+# ---------------------------------------------------------------------------
+
+run_setup() {
+  if [ -z "$SETUP_CMD" ]; then
+    echo "No setup command configured — skipping."
+    return
+  fi
+
+  echo "=== Running setup ==="
+  (cd "$REPO_DIR" && bash -c "$SETUP_CMD") 2>&1 | tee "${LOGS_DIR}/setup.log"
+  local rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ]; then
+    echo "Setup failed with exit code $rc"
+    return "$rc"
+  fi
+}
+
+run_tests() {
+  echo "=== Running tests (suite: ${TEST_SUITE}) ==="
+  (cd "$REPO_DIR" && bash -c "$TEST_CMD") 2>&1 | tee "${LOGS_DIR}/test.log"
+  return ${PIPESTATUS[0]}
+}
+
+# ---------------------------------------------------------------------------
+# Process helpers
+# ---------------------------------------------------------------------------
+
+stop_process() {
+  local pid="$1"
+  local signal="${2:-TERM}"
+
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "-$signal" "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Results & artifacts
+# ---------------------------------------------------------------------------
+
+write_results() {
+  local exit_code="$1"
+  local duration
+  local finished_at
+  local status
+  local instance_id
+
+  duration=$(( $(date +%s) - START_EPOCH ))
+  finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  status="failed"
+  if [ "$exit_code" -eq 0 ]; then
+    status="completed"
+  fi
+
+  instance_id=$(instance_metadata instance-id)
+
+  jq -n \
+    --arg runId "$RUN_ID" \
+    --arg branch "$REPO_BRANCH" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg startedAt "$STARTED_AT" \
+    --arg finishedAt "$finished_at" \
+    --arg status "$status" \
+    --arg instanceId "$instance_id" \
+    --argjson durationSeconds "$duration" \
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, startedAt: $startedAt, finishedAt: $finishedAt, status: $status, instanceId: $instanceId, durationSeconds: $durationSeconds}' > "$METADATA_FILE"
+
+  jq -n \
+    --arg runId "$RUN_ID" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg status "$status" \
+    --argjson exitCode "$exit_code" \
+    '{runId: $runId, testSuite: $testSuite, status: $status, exitCode: $exitCode}' > "$RESULTS_FILE"
+}
+
+upload_artifacts() {
+  aws s3 sync "$ARTIFACTS_DIR" "s3://${S3_BUCKET}/${RUN_ID}/" --region "$AWS_REGION"
+}
+
+send_result() {
+  local exit_code="$1"
+  local duration
+  local finished_at
+  local status
+  local message_body
+
+  if [ -z "$RESULT_QUEUE_URL" ]; then
+    return
+  fi
+
+  duration=$(( $(date +%s) - START_EPOCH ))
+  finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  status="failed"
+  if [ "$exit_code" -eq 0 ]; then
+    status="completed"
+  fi
+
+  message_body=$(jq -n \
+    --arg runId "$RUN_ID" \
+    --arg branch "$REPO_BRANCH" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg status "$status" \
+    --arg finishedAt "$finished_at" \
+    --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
+    --argjson durationSeconds "$duration" \
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix}')
+
+  aws sqs send-message --queue-url "$RESULT_QUEUE_URL" --message-body "$message_body" --region "$AWS_REGION" >/dev/null
+}
+
+terminate_instance() {
+  local instance_id
+
+  instance_id=$(instance_metadata instance-id)
+  if [ -n "$instance_id" ]; then
+    aws ec2 terminate-instances --instance-ids "$instance_id" --region "$AWS_REGION" >/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Finalize — cleanup, upload, report, terminate
+# ---------------------------------------------------------------------------
+
+finalize() {
+  local exit_code="$1"
+
+  set +e
+  trap - EXIT
+  stop_recording
+  write_results "$exit_code"
+  upload_artifacts
+  send_result "$exit_code"
+  terminate_instance
+  exit "$exit_code"
+}
+
+trap 'finalize "$?"' EXIT
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+clone_repo
+read_config
+start_recording
+run_setup
+run_tests

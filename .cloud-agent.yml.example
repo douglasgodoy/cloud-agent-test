@@ -1,0 +1,29 @@
+# .cloud-agent.yml
+# Place this file in the root of any repo to enable cloud agent E2E testing.
+#
+# The agent will:
+#   1. Clone your repo onto a fresh EC2 instance (c5.xlarge, Ubuntu 22.04)
+#   2. Run the `setup` script
+#   3. Run the suite-specific command (or `test` as fallback)
+#   4. Upload artifacts (video recording, logs) to S3
+#   5. Post results to Slack / GitLab MR
+
+# Shell commands to run before tests (install deps, build, start emulator, etc.)
+setup: |
+  cd my-app
+  npm ci
+
+# Default test command (used when no suite is specified or suite = "all")
+test: |
+  cd my-app
+  npm test
+
+# Named test suites — triggered with --suite <name> or test_suite in the API
+suites:
+  login: |
+    cd my-app
+    npm test -- --grep "login"
+
+  checkout: |
+    cd my-app
+    npm test -- --grep "checkout"
