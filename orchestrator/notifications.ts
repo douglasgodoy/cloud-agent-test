@@ -1,8 +1,9 @@
 // ---------------------------------------------------------------------------
-// Notifications — Slack & GitLab integration (best-effort, never throws)
+// Notifications — Telegram & GitLab integration (best-effort, never throws)
 // ---------------------------------------------------------------------------
 
-const SLACK_WEBHOOK_URL = process.env.SLACK_WEBHOOK_URL ?? "";
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID ?? "";
 const GITLAB_API_URL = process.env.GITLAB_API_URL ?? "";
 const GITLAB_API_TOKEN = process.env.GITLAB_API_TOKEN ?? "";
 const GITLAB_PROJECT_ID = process.env.GITLAB_PROJECT_ID ?? "";
@@ -49,13 +50,13 @@ function artifactConsoleUrl(runId: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Slack
+// Telegram
 // ---------------------------------------------------------------------------
 
-export async function sendSlackNotification(
+export async function sendTelegramNotification(
   result: RunResult,
 ): Promise<void> {
-  if (!SLACK_WEBHOOK_URL) return;
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
 
   const duration = formatDuration(result.durationSeconds);
   const url = artifactConsoleUrl(result.runId);
@@ -65,23 +66,30 @@ export async function sendSlackNotification(
     `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
     `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
     "",
-    `<${url}|View Artifacts>`,
+    `[View Artifacts](${url})`,
   ].join("\n");
 
   try {
-    const resp = await fetch(SLACK_WEBHOOK_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
+    const resp = await fetch(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: TELEGRAM_CHAT_ID,
+          text,
+          parse_mode: "Markdown",
+          disable_web_page_preview: true,
+        }),
+      },
+    );
 
     if (!resp.ok) {
-      console.error(
-        `Slack notification failed: ${resp.status} ${resp.statusText}`,
-      );
+      const body = await resp.text();
+      console.error(`Telegram notification failed: ${resp.status} ${body}`);
     }
   } catch (err) {
-    console.error("Slack notification error:", err);
+    console.error("Telegram notification error:", err);
   }
 }
 

@@ -5,7 +5,7 @@ Generic E2E test runner on AWS EC2. Dispatches ephemeral `c5.xlarge` instances t
 ## Architecture
 
 ```
-GitLab CI / Slack / CLI
+GitLab CI / Telegram / CLI
         │
         ▼
   Lambda Orchestrator  ──► DynamoDB (run state)
@@ -17,7 +17,7 @@ GitLab CI / Slack / CLI
         ├── read .cloud-agent.yml
         ├── run setup + tests (with screen recording)
         ├── upload artifacts → S3
-        └── send result → SQS → Lambda → Slack / GitLab MR
+        └── send result → SQS → Lambda → Telegram / GitLab MR
 ```
 
 ## AWS Resources
@@ -121,13 +121,15 @@ export AGENT_TOKEN=<AGENT_API_TOKEN>
 ./cli/run-agent.sh --branch develop --ami ami-0abc123
 ```
 
-## Slack Bot
+## Telegram Bot
 
-Slash command: `/test-agent [branch] [suite]`
+Bot: [@lex_tech_lab_bot](https://t.me/lex_tech_lab_bot)
+
+Command: `/test [branch] [suite]`
 
 Examples:
-- `/test-agent develop` — runs default suite on `develop`
-- `/test-agent feature/my-feature login` — runs `login` suite
+- `/test develop` — runs default suite on `develop`
+- `/test feature/my-feature login` — runs `login` suite
 
 ## GitLab CI
 
@@ -161,7 +163,8 @@ e2e-cloud:
 | Variable | Description |
 |---|---|
 | `TABLE_NAME` | DynamoDB table name |
-| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token |
+| `TELEGRAM_CHAT_ID` | Telegram chat ID for report delivery |
 | `GITLAB_API_URL` | GitLab API base URL |
 | `GITLAB_API_TOKEN` | GitLab API token |
 | `GITLAB_PROJECT_ID` | GitLab project ID |
@@ -176,8 +179,8 @@ e2e-cloud:
 │                               # Also lives at s3://confianca-test-artifacts/bootstrap/
 ├── orchestrator/
 │   ├── handler.ts             # Lambda: API routes + SQS consumer + timeout checker
-│   ├── notifications.ts       # Slack & GitLab notifications
-│   ├── slack.ts               # Slack slash command handler
+│   ├── notifications.ts       # Telegram & GitLab notifications
+│   ├── telegram.ts            # Telegram bot webhook handler
 │   ├── package.json
 │   └── tsconfig.json
 ├── cli/

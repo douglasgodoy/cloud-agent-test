@@ -18,7 +18,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
-import { sendSlackNotification, sendGitLabComment } from "./notifications";
+import { sendTelegramNotification, sendGitLabComment } from "./notifications";
 
 import type {
   APIGatewayProxyEventV2,
@@ -300,7 +300,7 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
     );
 
     await Promise.allSettled([
-      sendSlackNotification({
+      sendTelegramNotification({
         runId: msg.runId,
         branch: msg.branch,
         testSuite: msg.testSuite,
@@ -395,4 +395,4 @@ export async function handler(
   }
 }
 
-export { slackHandler } from "./slack";
+export { telegramHandler } from "./telegram";
