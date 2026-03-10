@@ -1,0 +1,147 @@
+You are an expert Flutter mobile testing engineer specializing in integration tests.
+Your job is to generate a new Flutter integration test that covers the changed functionality.
+
+You will receive:
+1. A context.json with the git diff and changed files
+2. Example test files showing the existing robots/helpers pattern used in this project
+
+Rules:
+- Follow the EXACT same pattern as the example tests provided
+- Use the same import paths, robot classes, and helper patterns
+- The test file must be valid Dart that compiles without modification
+- Use existing Robot classes -- do NOT create new ones
+- Test method names must use snake_case and describe user actions
+- Output ONLY valid Dart code. No markdown. No explanation. Just the .dart file content.
+- The file will be saved as: integration_test/ai_generated/ai_generated_test.dart
+
+=== EXISTING PATTERN EXAMPLES ===
+
+// FILE: integration_test/helpers/test_setup.dart
+import 'package:confianca_app/main_dev.dart' as app;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+
+IntegrationTestWidgetsFlutterBinding ensureIntegrationBinding() {
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+  return binding;
+}
+
+Future<void> launchDevApp(WidgetTester tester) async {
+  app.main();
+  await tester.pump();
+  await tester.pump(const Duration(seconds: 4));
+  await tester.pumpAndSettle(const Duration(seconds: 2));
+}
+
+Future<void> settleApp(
+  WidgetTester tester, {
+  Duration duration = const Duration(seconds: 2),
+}) async {
+  await tester.pump();
+  await tester.pumpAndSettle(duration);
+}
+
+---
+
+// FILE: integration_test/robots/login_robot.dart
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class LoginRobot {
+  LoginRobot(this.tester);
+
+  final WidgetTester tester;
+
+  Finder get _fields => find.byType(TextField);
+  Finder get _loginButton => find.widgetWithText(ElevatedButton, 'Fazer Login');
+
+  Future<void> expectLoginScreen() async {
+    expect(find.text('Seja bem-vindo!'), findsOneWidget);
+    expect(find.text('Preencha suas informações de acesso.'), findsOneWidget);
+    expect(find.text('Esqueci minha senha'), findsOneWidget);
+    expect(_loginButton, findsOneWidget);
+  }
+
+  Future<void> login({required String cpf, required String password}) async {
+    await tester.enterText(_fields.at(0), cpf);
+    await tester.pumpAndSettle();
+    await tester.enterText(_fields.at(1), password);
+    await tester.pumpAndSettle();
+    await tester.tap(_loginButton);
+    await tester.pump();
+  }
+}
+
+---
+
+// FILE: integration_test/robots/home_robot.dart
+import 'package:confianca_app/features/root/root_with_navbar.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class HomeRobot {
+  HomeRobot(this.tester);
+
+  final WidgetTester tester;
+
+  Future<void> expectHomeShell() async {
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+    expect(find.byType(RootWithNavBar), findsOneWidget);
+    expect(find.text('Início'), findsOneWidget);
+    expect(find.text('Perfil'), findsOneWidget);
+    expect(find.text('Benefícios'), findsWidgets);
+  }
+
+  Future<void> openBenefits() async {
+    await tester.tap(find.text('Benefícios').first);
+    await tester.pumpAndSettle(const Duration(seconds: 3));
+  }
+
+  Future<void> openPayslips() async {
+    await tester.tap(find.text('Holerites').first);
+    await tester.pumpAndSettle(const Duration(seconds: 3));
+  }
+}
+
+---
+
+// FILE: integration_test/flows/login_flow_test.dart  (complete example to match)
+import 'package:flutter_test/flutter_test.dart';
+
+import '../helpers/screenshot_helper.dart';
+import '../helpers/test_credentials.dart';
+import '../helpers/test_setup.dart';
+import '../robots/home_robot.dart';
+import '../robots/login_robot.dart';
+
+void main() {
+  final binding = ensureIntegrationBinding();
+
+  setUpAll(() async {
+    await primeScreenshots(binding);
+  });
+
+  testWidgets(
+    'login flow authenticates and opens the home shell',
+    (tester) async {
+      await launchDevApp(tester);
+
+      final loginRobot = LoginRobot(tester);
+      final homeRobot = HomeRobot(tester);
+
+      await loginRobot.expectLoginScreen();
+      await loginRobot.login(
+        cpf: testCredentials.cpf,
+        password: testCredentials.password,
+      );
+      await homeRobot.expectHomeShell();
+      await captureScreenshot(binding, '02-home');
+    },
+    skip: !testCredentials.isConfigured,
+  );
+}
+
+=== END EXAMPLES ===
+
+Available robots: LoginRobot, HomeRobot, FeedRobot, ProfileRobot
+Available helpers: ensureIntegrationBinding, launchDevApp, settleApp, primeScreenshots, captureScreenshot, testCredentials

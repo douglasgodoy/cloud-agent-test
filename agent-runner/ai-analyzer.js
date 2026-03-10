@@ -213,7 +213,46 @@ ${JSON.stringify(context, null, 2).slice(0, 15000)}`;
   writeOutput(result);
   console.log(`[ai-analyzer] Selected: ${result.selectedSuites.join(", ")} -- ${result.reasoning}`);
 }
-async function cmdGenerateTests() { writeOutput({ error: "not yet implemented" }); }
+async function cmdGenerateTests() {
+  if (!CONTEXT_FILE_ARG || !existsSync(CONTEXT_FILE_ARG)) {
+    console.log("[ai-analyzer] No context file -- skipping test generation");
+    writeOutput("// AI test generation skipped: no context available");
+    return;
+  }
+
+  const context = JSON.parse(readFileSync(CONTEXT_FILE_ARG, "utf8"));
+
+  // Read existing test examples (safe path join, no user input)
+  function readDartExample(dir, maxFiles = 2) {
+    if (!existsSync(dir)) return "";
+    const result = spawnSync("find", [dir, "-name", "*.dart", "-type", "f"], { encoding: "utf8" });
+    const files = (result.stdout || "").trim().split("\n").filter(Boolean).slice(0, maxFiles);
+    return files.map((f) => {
+      try { return `// FILE: ${f}\n${readFileSync(f, "utf8").slice(0, 3000)}`; } catch { return null; }
+    }).filter(Boolean).join("\n\n---\n\n");
+  }
+
+  const examples = [
+    readDartExample(join(REPO_DIR, "integration_test", "robots"), 2),
+    readDartExample(join(REPO_DIR, "integration_test", "flows"), 1),
+    readDartExample(join(REPO_DIR, "integration_test", "helpers"), 1),
+  ].filter(Boolean).join("\n\n===\n\n");
+
+  const systemPrompt = readPrompt("generate-tests");
+  const userMessage = `Existing test pattern examples:\n${examples}\n\nContext (what changed):\n${JSON.stringify({ git: context.git }, null, 2).slice(0, 12000)}`;
+
+  const dartCode = await callLLM(systemPrompt, userMessage);
+
+  // Strip markdown fences if LLM wrapped in them
+  const cleaned = dartCode
+    .replace(/^```dart\s*/m, "")
+    .replace(/^```\s*/m, "")
+    .replace(/```$/m, "")
+    .trim();
+
+  writeOutput(cleaned);
+  console.log(`[ai-analyzer] Generated test file (${cleaned.length} chars)`);
+}
 async function cmdAnalyzeReport() { writeOutput({ error: "not yet implemented" }); }
 
 // ---------------------------------------------------------------------------
