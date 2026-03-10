@@ -253,7 +253,22 @@ async function cmdGenerateTests() {
   writeOutput(cleaned);
   console.log(`[ai-analyzer] Generated test file (${cleaned.length} chars)`);
 }
-async function cmdAnalyzeReport() { writeOutput({ error: "not yet implemented" }); }
+async function cmdAnalyzeReport() {
+  const context = CONTEXT_FILE_ARG && existsSync(CONTEXT_FILE_ARG)
+    ? JSON.parse(readFileSync(CONTEXT_FILE_ARG, "utf8"))
+    : { git: { commits: "unknown", changedFiles: [] } };
+
+  const results = RESULTS_FILE_ARG && existsSync(RESULTS_FILE_ARG)
+    ? readFileSync(RESULTS_FILE_ARG, "utf8").slice(0, 15000)
+    : "No test results file provided";
+
+  const systemPrompt = readPrompt("analyze-report");
+  const userMessage = `Changes context:\n${JSON.stringify({ git: context.git }, null, 2)}\n\nTest results:\n${results}`;
+
+  const report = await callLLM(systemPrompt, userMessage);
+  writeOutput(report);
+  console.log("[ai-analyzer] Report generated");
+}
 
 // ---------------------------------------------------------------------------
 // Entry
