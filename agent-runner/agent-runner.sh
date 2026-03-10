@@ -148,6 +148,52 @@ stop_recording() {
 }
 
 # ---------------------------------------------------------------------------
+# Android emulator
+# ---------------------------------------------------------------------------
+
+start_emulator() {
+  if [ -z "${ANDROID_SDK_ROOT:-}" ]; then
+    echo "ANDROID_SDK_ROOT not set -- skipping emulator start"
+    return
+  fi
+
+  source /etc/profile.d/android-flutter.sh 2>/dev/null || true
+
+  notify_telegram "📱 *Starting Android emulator*
+*Run ID:* \`${RUN_ID}\`"
+
+  export DISPLAY=:99
+
+  "${ANDROID_SDK_ROOT}/emulator/emulator" \
+    -avd cloud_agent_pixel4 \
+    -no-audio -no-window -no-boot-anim \
+    -gpu swiftshader_indirect \
+    >"${LOGS_DIR}/emulator.log" 2>&1 &
+
+  EMULATOR_PID=$!
+
+  local BOOT_TIMEOUT=180
+  local elapsed=0
+  until "${ANDROID_SDK_ROOT}/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null | grep -q "1"; do
+    sleep 5
+    elapsed=$((elapsed + 5))
+    if [ "$elapsed" -ge "$BOOT_TIMEOUT" ]; then
+      notify_telegram "❌ *Emulator boot timeout after ${BOOT_TIMEOUT}s*
+*Run ID:* \`${RUN_ID}\`"
+      return 1
+    fi
+  done
+
+  notify_telegram "📱 *Emulator ready* (booted in ${elapsed}s)
+*Run ID:* \`${RUN_ID}\`"
+}
+
+stop_emulator() {
+  "${ANDROID_SDK_ROOT}/platform-tools/adb" emu kill 2>/dev/null || true
+  stop_process "${EMULATOR_PID}" TERM
+}
+
+# ---------------------------------------------------------------------------
 # Setup & test execution
 # ---------------------------------------------------------------------------
 
