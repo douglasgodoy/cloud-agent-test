@@ -194,6 +194,128 @@ stop_emulator() {
 }
 
 # ---------------------------------------------------------------------------
+# AI phases
+# ---------------------------------------------------------------------------
+
+collect_context() {
+  if [ ! -f "$AI_ANALYZER" ]; then
+    echo "[AI] ai-analyzer.js not found at ${AI_ANALYZER} -- skipping AI phases"
+    return
+  fi
+  notify_telegram "🔍 *Collecting change context*
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" \
+    node "$AI_ANALYZER" collect-context \
+    --repo-dir "$REPO_DIR" \
+    --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$CONTEXT_FILE" ]; then
+    local n
+    n=$(jq -r '.git.changedFiles | length' "$CONTEXT_FILE" 2>/dev/null || echo "?")
+    notify_telegram "✅ *Context collected* (${n} changed files)
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+ai_select_suites() {
+  if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
+  notify_telegram "🧠 *AI selecting test suites*
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
+    node "$AI_ANALYZER" select-suites \
+    --context "$CONTEXT_FILE" \
+    --config "${REPO_DIR}/.cloud-agent.yml" \
+    --output "$SELECTED_SUITES_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$SELECTED_SUITES_FILE" ]; then
+    SELECTED_SUITES=$(jq -r '.selectedSuites | join(",")' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
+    local reason
+    reason=$(jq -r '.reasoning' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
+    notify_telegram "✅ *Suites selected:* \`${SELECTED_SUITES:-all}\`
+_${reason}_
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+ai_generate_tests() {
+  if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
+  notify_telegram "✍️ *AI generating Dart integration test*
+*Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
+    node "$AI_ANALYZER" generate-tests \
+    --context "$CONTEXT_FILE" \
+    --repo-dir "$REPO_DIR" \
+    --output "$GENERATED_TEST_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$GENERATED_TEST_FILE" ]; then
+    local dest="${REPO_DIR}/integration_test/ai_generated/"
+    mkdir -p "$dest"
+    cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
+    notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+run_selected_suites() {
+  if [ -n "$SELECTED_SUITES" ]; then
+    local suite
+    for suite in $(echo "$SELECTED_SUITES" | tr ',' ' '); do
+      local suite_cmd
+      suite_cmd=$(yq -r ".suites.\"${suite}\" // \"\"" "$CONFIG_FILE")
+      if [ -n "$suite_cmd" ]; then
+        notify_telegram "🧪 *Running suite:* \`${suite}\`
+*Run ID:* \`${RUN_ID}\`"
+        (cd "$REPO_DIR" && bash -c "$suite_cmd") 2>&1 | tee -a "${LOGS_DIR}/test.log"
+      fi
+    done
+  else
+    run_tests
+  fi
+}
+
+run_generated_tests() {
+  local generated_dart="${REPO_DIR}/integration_test/ai_generated/ai_generated_test.dart"
+  if [ ! -f "$generated_dart" ]; then
+    echo "[AI] No generated test found -- skipping"
+    return
+  fi
+  notify_telegram "🤖 *Running AI-generated tests*
+*Run ID:* \`${RUN_ID}\`"
+
+  local flavor
+  flavor=$(yq -r '.ai.generate_tests.flavor // "dev"' "${REPO_DIR}/.cloud-agent.yml" 2>/dev/null || echo "dev")
+
+  (cd "$REPO_DIR" && fvm flutter test \
+    "integration_test/ai_generated/ai_generated_test.dart" \
+    "--flavor" "${flavor}" \
+    "--machine") \
+    2>&1 | tee -a "${LOGS_DIR}/test.log" || true
+}
+
+ai_generate_report() {
+  if [ ! -f "$AI_ANALYZER" ]; then return; fi
+  notify_telegram "📊 *AI analyzing test results*
+*Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
+    node "$AI_ANALYZER" analyze-report \
+    --context "$CONTEXT_FILE" \
+    --results "${LOGS_DIR}/test.log" \
+    --output "$REPORT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$REPORT_FILE" ]; then
+    local preview
+    preview=$(head -c 500 "$REPORT_FILE")
+    notify_telegram "📋 *AI Test Report*
+${preview}
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Setup & test execution
 # ---------------------------------------------------------------------------
 
