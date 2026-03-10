@@ -173,7 +173,46 @@ async function cmdCollectContext() {
   writeOutput(context);
   console.log(`[ai-analyzer] Context collected. Changed files: ${context.git.changedFiles.length}`);
 }
-async function cmdSelectSuites() { writeOutput({ error: "not yet implemented" }); }
+async function cmdSelectSuites() {
+  if (!CONTEXT_FILE_ARG || !existsSync(CONTEXT_FILE_ARG)) {
+    writeOutput({ selectedSuites: ["all"], reasoning: "No context -- running all suites", runAll: true });
+    return;
+  }
+  if (!CONFIG_FILE_ARG || !existsSync(CONFIG_FILE_ARG)) {
+    writeOutput({ selectedSuites: ["all"], reasoning: "No config -- running all suites", runAll: true });
+    return;
+  }
+
+  const context = JSON.parse(readFileSync(CONTEXT_FILE_ARG, "utf8"));
+  const configYaml = readFileSync(CONFIG_FILE_ARG, "utf8");
+
+  // Parse suite names from YAML (regex -- no yaml parser dependency)
+  const suitesMatch = configYaml.match(/^suites:\s*\n((?:\s+\w+:.*\n?)+)/m);
+  const suiteNames = suitesMatch
+    ? [...suitesMatch[1].matchAll(/^\s+(\w+):/gm)].map((m) => m[1])
+    : [];
+
+  if (suiteNames.length === 0) {
+    writeOutput({ selectedSuites: [], reasoning: "No suites defined in config", runAll: true });
+    return;
+  }
+
+  const systemPrompt = readPrompt("select-suites");
+  const userMessage = `Available suites: ${suiteNames.join(", ")}
+
+Context:
+${JSON.stringify(context, null, 2).slice(0, 15000)}`;
+
+  const response = await callLLM(systemPrompt, userMessage);
+
+  // Extract JSON (handle markdown code blocks)
+  const jsonMatch = response.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) throw new Error("LLM did not return valid JSON");
+
+  const result = JSON.parse(jsonMatch[0]);
+  writeOutput(result);
+  console.log(`[ai-analyzer] Selected: ${result.selectedSuites.join(", ")} -- ${result.reasoning}`);
+}
 async function cmdGenerateTests() { writeOutput({ error: "not yet implemented" }); }
 async function cmdAnalyzeReport() { writeOutput({ error: "not yet implemented" }); }
 
