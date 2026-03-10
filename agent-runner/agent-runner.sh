@@ -15,6 +15,24 @@ RESULT_QUEUE_URL=${RESULT_QUEUE_URL:-}
 AWS_REGION=${AWS_REGION:-us-east-1}
 WORK_ROOT=${WORK_ROOT:-/opt/cloud-agent}
 
+# AI configuration
+AI_PROVIDER=${AI_PROVIDER:-claude}
+AI_MODEL=${AI_MODEL:-claude-sonnet-4-6}
+AI_API_KEY=${AI_API_KEY:-}
+MAIN_BRANCH=${MAIN_BRANCH:-main}
+
+# AI artifact paths
+AI_DIR="${ARTIFACTS_DIR}/ai"
+CONTEXT_FILE="${AI_DIR}/context.json"
+SELECTED_SUITES_FILE="${AI_DIR}/selected-suites.json"
+GENERATED_TEST_FILE="${AI_DIR}/generated-tests/ai_generated_test.dart"
+TEST_RESULTS_FILE="${AI_DIR}/test-results.json"
+REPORT_FILE="${AI_DIR}/report.md"
+
+AI_ANALYZER=${AI_ANALYZER:-/usr/local/bin/ai-analyzer.js}
+SELECTED_SUITES=""
+EMULATOR_PID=""
+
 RUN_DIR="${WORK_ROOT}/${RUN_ID}"
 REPO_DIR="${RUN_DIR}/repo"
 ARTIFACTS_DIR="${RUN_DIR}/artifacts"
@@ -33,7 +51,7 @@ STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
 TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
 
-mkdir -p "$VIDEO_DIR" "$SCREENSHOTS_DIR" "$LOGS_DIR"
+mkdir -p "$VIDEO_DIR" "$SCREENSHOTS_DIR" "$LOGS_DIR" "$AI_DIR" "${AI_DIR}/generated-tests"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 # ---------------------------------------------------------------------------
