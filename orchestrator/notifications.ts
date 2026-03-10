@@ -53,21 +53,8 @@ function artifactConsoleUrl(runId: string): string {
 // Telegram
 // ---------------------------------------------------------------------------
 
-export async function sendTelegramNotification(
-  result: RunResult,
-): Promise<void> {
+async function sendTelegramMessage(text: string): Promise<void> {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
-
-  const duration = formatDuration(result.durationSeconds);
-  const url = artifactConsoleUrl(result.runId);
-
-  const text = [
-    `*Cloud Agent Report — ${result.testSuite} E2E*`,
-    `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
-    `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
-    "",
-    `[View Artifacts](${url})`,
-  ].join("\n");
 
   try {
     const resp = await fetch(
@@ -91,6 +78,43 @@ export async function sendTelegramNotification(
   } catch (err) {
     console.error("Telegram notification error:", err);
   }
+}
+
+export async function sendLaunchNotification(params: {
+  runId: string;
+  branch: string;
+  testSuite: string;
+  instanceId: string;
+}): Promise<void> {
+  const text = [
+    `🚀 *Cloud Agent Launched*`,
+    "",
+    `*Branch:* ${params.branch}`,
+    `*Suite:* ${params.testSuite}`,
+    `*Run ID:* \`${params.runId}\``,
+    `*Instance:* \`${params.instanceId}\``,
+    "",
+    "⏳ Waiting for EC2 instance to boot...",
+  ].join("\n");
+
+  await sendTelegramMessage(text);
+}
+
+export async function sendTelegramNotification(
+  result: RunResult,
+): Promise<void> {
+  const duration = formatDuration(result.durationSeconds);
+  const url = artifactConsoleUrl(result.runId);
+
+  const text = [
+    `*Cloud Agent Report — ${result.testSuite} E2E*`,
+    `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
+    `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
+    "",
+    `[View Artifacts](${url})`,
+  ].join("\n");
+
+  await sendTelegramMessage(text);
 }
 
 // ---------------------------------------------------------------------------

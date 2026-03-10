@@ -18,7 +18,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
-import { sendTelegramNotification, sendGitLabComment } from "./notifications";
+import { sendTelegramNotification, sendLaunchNotification, sendGitLabComment } from "./notifications";
 
 import type {
   APIGatewayProxyEventV2,
@@ -39,6 +39,8 @@ const REGION = process.env.AWS_REGION ?? "us-east-1";
 const AGENT_API_TOKEN = process.env.AGENT_API_TOKEN!;
 const RESULT_QUEUE_URL = process.env.RESULT_QUEUE_URL ?? "";
 const DEFAULT_REPO_URL = process.env.REPO_URL ?? "";
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID ?? "";
 
 // ---------------------------------------------------------------------------
 // SDK clients (reused across warm invocations)
@@ -151,6 +153,8 @@ async function dispatchHandler(
     S3_BUCKET,
     RESULT_QUEUE_URL,
     AWS_REGION: REGION,
+    TELEGRAM_BOT_TOKEN,
+    TELEGRAM_CHAT_ID,
   });
 
   const runParams: RunInstancesCommandInput = {
@@ -179,6 +183,15 @@ async function dispatchHandler(
       ExpressionAttributeValues: { ":iid": { S: instanceId } },
     }),
   );
+
+  // Notify Telegram (best-effort, don't block response) -------------------
+
+  sendLaunchNotification({
+    runId,
+    branch: body.branch,
+    testSuite,
+    instanceId,
+  }).catch(() => {});
 
   return jsonResponse(201, { runId, status: "launching" });
 }

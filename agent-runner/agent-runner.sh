@@ -30,8 +30,27 @@ FFMPEG_PID=""
 START_EPOCH=$(date +%s)
 STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
+TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+
 mkdir -p "$VIDEO_DIR" "$SCREENSHOTS_DIR" "$LOGS_DIR"
 exec > >(tee -a "$LOG_FILE") 2>&1
+
+# ---------------------------------------------------------------------------
+# Telegram status updates (best-effort, never fails the build)
+# ---------------------------------------------------------------------------
+
+notify_telegram() {
+  local text="$1"
+  if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+    return
+  fi
+  curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -n --arg chat_id "$TELEGRAM_CHAT_ID" --arg text "$text" \
+      '{chat_id: $chat_id, text: $text, parse_mode: "Markdown", disable_web_page_preview: true}')" \
+    >/dev/null 2>&1 || true
+}
 
 # ---------------------------------------------------------------------------
 # IMDS helpers
@@ -238,9 +257,27 @@ terminate_instance() {
 
 finalize() {
   local exit_code="$1"
+  local duration
+  local status_emoji
 
   set +e
   trap - EXIT
+
+  duration=$(( $(date +%s) - START_EPOCH ))
+  if [ "$exit_code" -eq 0 ]; then
+    status_emoji="✅ completed"
+  else
+    status_emoji="❌ failed (exit code: ${exit_code})"
+  fi
+
+  notify_telegram "🏁 *Tests finished*
+*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
+*Status:* ${status_emoji}
+*Duration:* $((duration / 60))m $((duration % 60))s
+*Run ID:* \`${RUN_ID}\`
+
+⬆️ Uploading artifacts..."
+
   stop_recording
   write_results "$exit_code"
   upload_artifacts
@@ -255,8 +292,29 @@ trap 'finalize "$?"' EXIT
 # Main
 # ---------------------------------------------------------------------------
 
+notify_telegram "📦 *Cloning repo*
+*Branch:* ${REPO_BRANCH}
+*Suite:* ${TEST_SUITE}
+*Run ID:* \`${RUN_ID}\`"
+
 clone_repo
 read_config
+
+notify_telegram "⚙️ *Running setup*
+*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
+*Run ID:* \`${RUN_ID}\`
+\`\`\`
+${SETUP_CMD:-no setup configured}
+\`\`\`"
+
 start_recording
 run_setup
+
+notify_telegram "🧪 *Running tests*
+*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
+*Run ID:* \`${RUN_ID}\`
+\`\`\`
+${TEST_CMD}
+\`\`\`"
+
 run_tests
