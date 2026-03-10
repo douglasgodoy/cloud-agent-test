@@ -422,8 +422,10 @@ send_result() {
     --arg status "$status" \
     --arg finishedAt "$finished_at" \
     --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
+    --arg selectedSuites "${SELECTED_SUITES:-all}" \
+    --arg aiReport "s3://${S3_BUCKET}/${RUN_ID}/ai/report.md" \
     --argjson durationSeconds "$duration" \
-    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix}')
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix, selectedSuites: $selectedSuites, aiReport: $aiReport}')
 
   aws sqs send-message --queue-url "$RESULT_QUEUE_URL" --message-body "$message_body" --region "$AWS_REGION" >/dev/null
 }
@@ -491,21 +493,34 @@ notify_telegram "📦 *Cloning repo*
 clone_repo
 read_config
 
+# AI Phase 1: understand the changes
+collect_context
+ai_select_suites
+ai_generate_tests
+
+# Start Android emulator (after AI phases to save boot time)
+start_emulator
+
+# Start screen recording (mirrors emulator display)
+start_recording
+
 notify_telegram "⚙️ *Running setup*
-*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
-*Run ID:* \`${RUN_ID}\`
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`
 \`\`\`
 ${SETUP_CMD:-no setup configured}
 \`\`\`"
 
-start_recording
 run_setup
 
 notify_telegram "🧪 *Running tests*
-*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
-*Run ID:* \`${RUN_ID}\`
-\`\`\`
-${TEST_CMD}
-\`\`\`"
+*Branch:* ${REPO_BRANCH} | *Suites:* ${SELECTED_SUITES:-all}
+*Run ID:* \`${RUN_ID}\`"
 
-run_tests
+run_selected_suites
+run_generated_tests
+
+# AI Phase 2: report on results
+ai_generate_report
+
+# Teardown emulator before finalize uploads
+stop_emulator
