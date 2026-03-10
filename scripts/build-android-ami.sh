@@ -60,9 +60,21 @@ exec > /var/log/android-ami-build.log 2>&1
 
 echo "=== Starting Android AMI build \$(date) ==="
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y curl unzip awscli
+# Wait for unattended-upgrades to release the apt lock (common on first boot)
+echo "Waiting for apt lock..."
+systemctl stop unattended-upgrades 2>/dev/null || true
+apt-get -o DPkg::Lock::Timeout=180 update -qq
+apt-get -o DPkg::Lock::Timeout=180 install -y curl unzip awscli
+
+# Wait for IAM instance profile credentials to be available
+echo "Waiting for IAM credentials..."
+for i in \$(seq 1 30); do
+  if aws sts get-caller-identity --region ${REGION} >/dev/null 2>&1; then
+    echo "IAM credentials ready (attempt \${i})"
+    break
+  fi
+  sleep 10
+done
 
 # Download and run setup-android.sh
 aws s3 cp s3://${S3_BUCKET}/bootstrap/setup-android.sh /tmp/setup-android.sh --region ${REGION}
