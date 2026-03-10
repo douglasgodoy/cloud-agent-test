@@ -49,12 +49,16 @@ aws s3 rm "s3://${S3_BUCKET}/${SIGNAL_KEY}" --region "$REGION" 2>/dev/null || tr
 # Step 2: Launch builder EC2
 # ---------------------------------------------------------------------------
 
-USERDATA=$(cat <<USERDATA_EOF | base64 -w0
+# Write userdata to a temp file -- AWS CLI accepts plaintext and encodes it
+USERDATA_FILE=$(mktemp /tmp/android-ami-userdata-XXXXXX.sh)
+trap 'rm -f "$USERDATA_FILE"' EXIT
+
+cat > "$USERDATA_FILE" <<USERDATA_EOF
 #!/usr/bin/env bash
 set -euo pipefail
 exec > /var/log/android-ami-build.log 2>&1
 
-echo "=== Starting Android AMI build $(date) ==="
+echo "=== Starting Android AMI build \$(date) ==="
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
@@ -65,12 +69,11 @@ aws s3 cp s3://${S3_BUCKET}/bootstrap/setup-android.sh /tmp/setup-android.sh --r
 chmod +x /tmp/setup-android.sh
 /tmp/setup-android.sh
 
-echo "=== Build complete $(date) ==="
+echo "=== Build complete \$(date) ==="
 
 # Signal success to S3
 echo "done" | aws s3 cp - s3://${S3_BUCKET}/${SIGNAL_KEY} --region ${REGION}
 USERDATA_EOF
-)
 
 echo "Launching builder instance..."
 
@@ -82,7 +85,7 @@ INSTANCE_ID=$(aws ec2 run-instances \
   --iam-instance-profile Name="$IAM_PROFILE" \
   --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":60,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${BUILD_ID}},{Key=Project,Value=confianca},{Key=Role,Value=android-ami-builder}]" \
-  --user-data "$USERDATA" \
+  --user-data "file://${USERDATA_FILE}" \
   --region "$REGION" \
   --query "Instances[0].InstanceId" \
   --output text)
@@ -95,9 +98,9 @@ echo "   Monitor logs: aws ssm start-session --target ${INSTANCE_ID}  (or check 
 # ---------------------------------------------------------------------------
 
 echo ""
-echo "⏳ Waiting for setup-android.sh to complete (up to 40 min)..."
+echo "⏳ Waiting for setup-android.sh to complete (up to 60 min)..."
 
-MAX_WAIT=2400  # 40 minutes
+MAX_WAIT=3600  # 60 minutes
 POLL_INTERVAL=30
 elapsed=0
 
@@ -117,6 +120,7 @@ done
 
 if [ "$SIGNAL" != "done" ]; then
   echo "❌ Timed out after ${MAX_WAIT}s. Check /var/log/android-ami-build.log on ${INSTANCE_ID}"
+  echo "   SSM: aws ssm start-session --target ${INSTANCE_ID} --region ${REGION}"
   echo "   To terminate: aws ec2 terminate-instances --instance-ids ${INSTANCE_ID} --region ${REGION}"
   exit 1
 fi
