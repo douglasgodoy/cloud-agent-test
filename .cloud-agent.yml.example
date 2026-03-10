@@ -27,3 +27,35 @@ suites:
   checkout: |
     cd my-app
     npm test -- --grep "checkout"
+
+# ---------------------------------------------------------------------------
+# AI Configuration (optional)
+# ---------------------------------------------------------------------------
+ai:
+  enabled: true
+
+  # LLM provider: claude | gemini | openai
+  # The API key is passed via AI_API_KEY env var (set as Lambda environment secret)
+  provider: claude
+  model: claude-sonnet-4-6
+
+  # What context sources to use when analyzing changes
+  context_sources:
+    git_diff: true
+    git_commits: true
+    claude_artifacts: true   # reads .claude/CLAUDE.md if present
+
+  # Smart suite selection -- run only suites relevant to the changes
+  smart_selection:
+    enabled: true
+    fallback: all            # what to do if AI selection fails
+
+  # AI-generated Dart integration tests
+  generate_tests:
+    enabled: true
+    output_dir: integration_test/ai_generated
+    flavor: dev              # Flutter flavor to use when running generated tests
+
+  # Post-test analysis report
+  report:
+    enabled: true
