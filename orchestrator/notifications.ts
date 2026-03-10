@@ -23,6 +23,18 @@ export interface RunResult {
 }
 
 // ---------------------------------------------------------------------------
+// Cost constants (c5.xlarge on-demand us-east-1)
+// ---------------------------------------------------------------------------
+
+const COST_PER_HOUR = 0.17; // USD per hour for c5.xlarge
+
+export function estimateCost(durationSeconds: number): string {
+  const hours = durationSeconds / 3600;
+  const cost = hours * COST_PER_HOUR;
+  return `$${cost.toFixed(4)}`;
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -53,30 +65,41 @@ function artifactConsoleUrl(runId: string): string {
 // Telegram
 // ---------------------------------------------------------------------------
 
-async function sendTelegramMessage(text: string): Promise<void> {
+async function sendTelegramMessage(
+  text: string,
+  retries = 2,
+): Promise<void> {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
 
-  try {
-    const resp = await fetch(
-      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: TELEGRAM_CHAT_ID,
-          text,
-          parse_mode: "Markdown",
-          disable_web_page_preview: true,
-        }),
-      },
-    );
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const resp = await fetch(
+        `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: TELEGRAM_CHAT_ID,
+            text,
+            parse_mode: "Markdown",
+            disable_web_page_preview: true,
+          }),
+        },
+      );
 
-    if (!resp.ok) {
-      const body = await resp.text();
-      console.error(`Telegram notification failed: ${resp.status} ${body}`);
+      if (!resp.ok) {
+        const body = await resp.text();
+        console.error(`Telegram notification failed: ${resp.status} ${body}`);
+      }
+      return;
+    } catch (err) {
+      if (attempt < retries) {
+        console.warn(`Telegram send attempt ${attempt + 1} failed, retrying...`);
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      console.error("Telegram notification error:", err);
     }
-  } catch (err) {
-    console.error("Telegram notification error:", err);
   }
 }
 
@@ -104,14 +127,53 @@ export async function sendTelegramNotification(
   result: RunResult,
 ): Promise<void> {
   const duration = formatDuration(result.durationSeconds);
+  const cost = estimateCost(result.durationSeconds);
   const url = artifactConsoleUrl(result.runId);
 
   const text = [
     `*Cloud Agent Report — ${result.testSuite} E2E*`,
     `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
     `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
+    `*Estimated cost:* ${cost}`,
     "",
     `[View Artifacts](${url})`,
+  ].join("\n");
+
+  await sendTelegramMessage(text);
+}
+
+export async function sendConcurrencyWarning(params: {
+  activeCount: number;
+  branch: string;
+  testSuite: string;
+}): Promise<void> {
+  const text = [
+    `⚠️ *Cost Warning — High Concurrency*`,
+    "",
+    `*${params.activeCount} instances* already running.`,
+    `Launching another for *${params.branch}* (${params.testSuite}).`,
+    "",
+    `💰 Estimated burn rate: ~$${(params.activeCount * COST_PER_HOUR).toFixed(2)}/hr`,
+  ].join("\n");
+
+  await sendTelegramMessage(text);
+}
+
+export async function sendTimeoutAlert(params: {
+  runIds: string[];
+  instanceIds: string[];
+}): Promise<void> {
+  const costPerInstance = estimateCost(30 * 60); // 30 min timeout
+  const totalCost = estimateCost(30 * 60 * params.runIds.length);
+
+  const text = [
+    `🔴 *Timeout Alert — Stale Instances Terminated*`,
+    "",
+    `*${params.runIds.length} run(s)* exceeded the 30-minute timeout.`,
+    `*Instances:* ${params.instanceIds.map((id) => `\`${id}\``).join(", ")}`,
+    `*Run IDs:* ${params.runIds.map((id) => `\`${id}\``).join(", ")}`,
+    "",
+    `💸 *Wasted cost:* ~${totalCost} (${costPerInstance} each)`,
   ].join("\n");
 
   await sendTelegramMessage(text);

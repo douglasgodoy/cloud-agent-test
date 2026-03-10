@@ -270,10 +270,15 @@ finalize() {
     status_emoji="❌ failed (exit code: ${exit_code})"
   fi
 
+  # c5.xlarge = $0.17/hr
+  local cost
+  cost=$(echo "scale=4; ${duration} * 0.17 / 3600" | bc)
+
   notify_telegram "🏁 *Tests finished*
 *Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
 *Status:* ${status_emoji}
 *Duration:* $((duration / 60))m $((duration % 60))s
+*Estimated cost:* \$${cost}
 *Run ID:* \`${RUN_ID}\`
 
 ⬆️ Uploading artifacts..."

@@ -18,7 +18,14 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
-import { sendTelegramNotification, sendLaunchNotification, sendGitLabComment } from "./notifications";
+import {
+  sendTelegramNotification,
+  sendLaunchNotification,
+  sendConcurrencyWarning,
+  sendTimeoutAlert,
+  sendGitLabComment,
+  estimateCost,
+} from "./notifications";
 
 import type {
   APIGatewayProxyEventV2,
@@ -122,6 +129,35 @@ async function dispatchHandler(
     return jsonResponse(400, { message: "branch is required" });
   }
 
+  // Check active instances ------------------------------------------------
+
+  const MAX_CONCURRENT = 3;
+  const activeScan = await dynamo.send(
+    new ScanCommand({
+      TableName: TABLE_NAME,
+      FilterExpression: "#st = :launching",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: { ":launching": { S: "launching" } },
+      Select: "COUNT",
+    }),
+  );
+
+  const activeCount = activeScan.Count ?? 0;
+
+  if (activeCount >= MAX_CONCURRENT) {
+    return jsonResponse(429, {
+      message: `Too many active runs (${activeCount}/${MAX_CONCURRENT}). Wait for current runs to finish.`,
+    });
+  }
+
+  if (activeCount > 0) {
+    await sendConcurrencyWarning({
+      activeCount,
+      branch: body.branch,
+      testSuite: body.test_suite ?? "default",
+    });
+  }
+
   const runId = uuidv4();
   const startedAt = new Date().toISOString();
   const testSuite = body.test_suite ?? "default";
@@ -184,14 +220,14 @@ async function dispatchHandler(
     }),
   );
 
-  // Notify Telegram (best-effort, don't block response) -------------------
+  // Notify Telegram (best-effort) ------------------------------------------
 
-  sendLaunchNotification({
+  await sendLaunchNotification({
     runId,
     branch: body.branch,
     testSuite,
     instanceId,
-  }).catch(() => {});
+  });
 
   return jsonResponse(201, { runId, status: "launching" });
 }
@@ -363,6 +399,10 @@ export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
     .map((item) => item.instanceId?.S)
     .filter((id): id is string => !!id && id !== "");
 
+  const runIds = staleItems
+    .map((item) => item.runId?.S)
+    .filter((id): id is string => !!id);
+
   if (instanceIds.length > 0) {
     await ec2.send(
       new TerminateInstancesCommand({ InstanceIds: instanceIds }),
@@ -383,6 +423,8 @@ export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
       }),
     );
   }
+
+  await sendTimeoutAlert({ runIds, instanceIds });
 
   console.log(`Timed out ${staleItems.length} stale run(s)`);
 }
