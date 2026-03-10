@@ -48,6 +48,9 @@ const RESULT_QUEUE_URL = process.env.RESULT_QUEUE_URL ?? "";
 const DEFAULT_REPO_URL = process.env.REPO_URL ?? "";
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? "";
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID ?? "";
+const AI_PROVIDER_ENV = process.env.AI_PROVIDER ?? "claude";
+const AI_MODEL_ENV = process.env.AI_MODEL ?? "claude-sonnet-4-6";
+const AI_API_KEY_ENV = process.env.AI_API_KEY ?? "";
 
 // ---------------------------------------------------------------------------
 // SDK clients (reused across warm invocations)
@@ -93,6 +96,11 @@ function buildUserData(params: Record<string, string>): string {
     "  curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq",
     `  aws s3 cp s3://${S3_BUCKET}/bootstrap/agent-runner.sh /usr/local/bin/agent-runner.sh`,
     "  chmod +x /usr/local/bin/agent-runner.sh",
+    `  aws s3 cp s3://${S3_BUCKET}/bootstrap/ai-analyzer.js /usr/local/bin/ai-analyzer.js`,
+    `  aws s3 sync s3://${S3_BUCKET}/bootstrap/prompts/ /usr/local/bin/prompts/`,
+    `  aws s3 cp s3://${S3_BUCKET}/bootstrap/setup-android.sh /usr/local/bin/setup-android.sh`,
+    "  chmod +x /usr/local/bin/setup-android.sh",
+    "  /usr/local/bin/setup-android.sh 2>&1 | tee /var/log/setup-android.log || true",
     "fi",
     "",
     "exec /usr/local/bin/agent-runner.sh",
@@ -109,6 +117,9 @@ interface DispatchBody {
   test_suite?: string;
   ami_id?: string;
   repo_url?: string;
+  ai_provider?: string;   // claude | gemini | openai (overrides Lambda env default)
+  ai_model?: string;      // model name override
+  main_branch?: string;   // default: "main"
 }
 
 async function dispatchHandler(
@@ -191,6 +202,10 @@ async function dispatchHandler(
     AWS_REGION: REGION,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
+    AI_PROVIDER: body.ai_provider ?? AI_PROVIDER_ENV,
+    AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
+    AI_API_KEY: AI_API_KEY_ENV,
+    MAIN_BRANCH: body.main_branch ?? "main",
   });
 
   const runParams: RunInstancesCommandInput = {
@@ -320,6 +335,8 @@ interface ResultMessage {
   finishedAt: string;
   durationSeconds: number;
   s3Prefix: string;
+  aiReport?: string;        // S3 URI to report.md
+  selectedSuites?: string;  // comma-separated suite names
 }
 
 export async function resultsHandler(event: SQSEvent): Promise<void> {
