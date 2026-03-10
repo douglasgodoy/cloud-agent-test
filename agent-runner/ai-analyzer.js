@@ -130,7 +130,49 @@ function writeOutput(data) {
 // Commands (stubs -- filled in subsequent tasks)
 // ---------------------------------------------------------------------------
 
-async function cmdCollectContext() { writeOutput({ error: "not yet implemented" }); }
+async function cmdCollectContext() {
+  const MAIN_BRANCH = process.env.MAIN_BRANCH || "main";
+
+  // Git diff vs main branch (exclude lock files)
+  const diff = runCmd("git", [
+    "diff", `origin/${MAIN_BRANCH}...HEAD`,
+    "--", ".", ":(exclude)*.lock", ":(exclude)pubspec.lock",
+  ]);
+
+  // Recent commit messages on this branch vs main
+  const commits = runCmd("git", [
+    "log", `origin/${MAIN_BRANCH}..HEAD`,
+    "--oneline", "--no-merges",
+  ]);
+
+  // Changed files list
+  const changedFilesRaw = runCmd("git", [
+    "diff", "--name-only", `origin/${MAIN_BRANCH}...HEAD`,
+  ]);
+
+  // Claude Code project context (.claude/CLAUDE.md)
+  const claudeMd = (() => {
+    const p = join(REPO_DIR, ".claude", "CLAUDE.md");
+    return existsSync(p) ? readFileSync(p, "utf8").slice(0, 3000) : null;
+  })();
+
+  const context = {
+    collectedAt: new Date().toISOString(),
+    mainBranch: MAIN_BRANCH,
+    repoDir: REPO_DIR,
+    git: {
+      commits: commits || "(no commits)",
+      changedFiles: changedFilesRaw ? changedFilesRaw.split("\n").filter(Boolean) : [],
+      diff: diff ? diff.slice(0, 20000) : "(no diff -- branch is up to date with main)",
+    },
+    claudeCode: {
+      projectContext: claudeMd,
+    },
+  };
+
+  writeOutput(context);
+  console.log(`[ai-analyzer] Context collected. Changed files: ${context.git.changedFiles.length}`);
+}
 async function cmdSelectSuites() { writeOutput({ error: "not yet implemented" }); }
 async function cmdGenerateTests() { writeOutput({ error: "not yet implemented" }); }
 async function cmdAnalyzeReport() { writeOutput({ error: "not yet implemented" }); }
