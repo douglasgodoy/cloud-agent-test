@@ -55,21 +55,35 @@ trap 'rm -f "$USERDATA_FILE"' EXIT
 
 cat > "$USERDATA_FILE" <<USERDATA_EOF
 #!/usr/bin/env bash
-set -euo pipefail
 exec > /var/log/android-ami-build.log 2>&1
+set -euo pipefail
 
 echo "=== Starting Android AMI build \$(date) ==="
 
-# Wait for unattended-upgrades to release the apt lock (common on first boot)
-echo "Waiting for apt lock..."
+# Stop unattended-upgrades and wait for apt lock
 systemctl stop unattended-upgrades 2>/dev/null || true
-apt-get -o DPkg::Lock::Timeout=180 update -qq
-apt-get -o DPkg::Lock::Timeout=180 install -y curl unzip awscli
+systemctl kill --kill-who=all apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+while ! flock -n /var/lib/dpkg/lock-frontend -c true 2>/dev/null; do
+  echo "Waiting for apt lock..."
+  sleep 5
+done
 
-# Wait for IAM instance profile credentials to be available
+# Install curl + unzip (both in Ubuntu main repo -- no universe needed)
+apt-get -o DPkg::Lock::Timeout=120 update -qq
+apt-get -o DPkg::Lock::Timeout=120 install -y curl unzip
+
+# Install AWS CLI v2 binary (official, no apt repo dependency)
+echo "Installing AWS CLI v2..."
+curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+unzip -q /tmp/awscliv2.zip -d /tmp/awscli-pkg
+/tmp/awscli-pkg/aws/install
+rm -rf /tmp/awscliv2.zip /tmp/awscli-pkg
+echo "AWS CLI version: \$(aws --version)"
+
+# Wait for IAM credentials
 echo "Waiting for IAM credentials..."
 for i in \$(seq 1 30); do
-  if aws sts get-caller-identity --region ${REGION} >/dev/null 2>&1; then
+  if /usr/local/bin/aws sts get-caller-identity --region ${REGION} >/dev/null 2>&1; then
     echo "IAM credentials ready (attempt \${i})"
     break
   fi
@@ -77,14 +91,14 @@ for i in \$(seq 1 30); do
 done
 
 # Download and run setup-android.sh
-aws s3 cp s3://${S3_BUCKET}/bootstrap/setup-android.sh /tmp/setup-android.sh --region ${REGION}
+/usr/local/bin/aws s3 cp s3://${S3_BUCKET}/bootstrap/setup-android.sh /tmp/setup-android.sh --region ${REGION}
 chmod +x /tmp/setup-android.sh
 /tmp/setup-android.sh
 
 echo "=== Build complete \$(date) ==="
 
-# Signal success to S3
-echo "done" | aws s3 cp - s3://${S3_BUCKET}/${SIGNAL_KEY} --region ${REGION}
+# Signal success
+echo "done" | /usr/local/bin/aws s3 cp - s3://${S3_BUCKET}/${SIGNAL_KEY} --region ${REGION}
 USERDATA_EOF
 
 echo "Launching builder instance..."
