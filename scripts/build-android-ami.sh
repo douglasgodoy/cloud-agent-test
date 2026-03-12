@@ -21,7 +21,7 @@ UPDATE_LAUNCH_TEMPLATE=${UPDATE_LAUNCH_TEMPLATE:-false}
 BASE_AMI=ami-04680790a315cd58d
 IAM_PROFILE=confianca-cloud-agent-profile
 SECURITY_GROUP=sg-0ebd84d75e6252317
-SUBNET_ID=subnet-072678c79ab54d9bd
+SUBNET_ID=subnet-0e09192bfd5d00ff3  # private-us-east-1a, routes via NAT gateway
 LAUNCH_TEMPLATE_ID=lt-0726ac4d14ebf6062
 
 SIGNAL_KEY="bootstrap/android-ami-build-signal.txt"
@@ -49,56 +49,32 @@ aws s3 rm "s3://${S3_BUCKET}/${SIGNAL_KEY}" --region "$REGION" 2>/dev/null || tr
 # Step 2: Launch builder EC2
 # ---------------------------------------------------------------------------
 
-# Write userdata to a temp file -- AWS CLI accepts plaintext and encodes it
-USERDATA_FILE=$(mktemp /tmp/android-ami-userdata-XXXXXX.sh)
+# Upload bootstrap-android.sh to S3 first
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+aws s3 cp "${SCRIPT_DIR}/../agent-runner/bootstrap-android.sh" \
+  "s3://${S3_BUCKET}/bootstrap/bootstrap-android.sh" --region "$REGION"
+echo "✅ bootstrap-android.sh uploaded to S3"
+
+# Generate a 30-min presigned URL so EC2 can download without AWS CLI
+BOOTSTRAP_URL=$(aws s3 presign \
+  "s3://${S3_BUCKET}/bootstrap/bootstrap-android.sh" \
+  --expires-in 1800 --region "$REGION")
+
+# Minimal cloud-config: download the bootstrap script via presigned URL and run it.
+# No embedded scripts = no bash variable expansion issues.
+USERDATA_FILE=$(mktemp /tmp/android-ami-userdata-XXXXXX.txt)
 trap 'rm -f "$USERDATA_FILE"' EXIT
 
 cat > "$USERDATA_FILE" <<USERDATA_EOF
-#!/usr/bin/env bash
-exec > /var/log/android-ami-build.log 2>&1
-set -euo pipefail
-
-echo "=== Starting Android AMI build \$(date) ==="
-
-# Stop unattended-upgrades and wait for apt lock
-systemctl stop unattended-upgrades 2>/dev/null || true
-systemctl kill --kill-who=all apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
-while ! flock -n /var/lib/dpkg/lock-frontend -c true 2>/dev/null; do
-  echo "Waiting for apt lock..."
-  sleep 5
-done
-
-# Install curl + unzip (both in Ubuntu main repo -- no universe needed)
-apt-get -o DPkg::Lock::Timeout=120 update -qq
-apt-get -o DPkg::Lock::Timeout=120 install -y curl unzip
-
-# Install AWS CLI v2 binary (official, no apt repo dependency)
-echo "Installing AWS CLI v2..."
-curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
-unzip -q /tmp/awscliv2.zip -d /tmp/awscli-pkg
-/tmp/awscli-pkg/aws/install
-rm -rf /tmp/awscliv2.zip /tmp/awscli-pkg
-echo "AWS CLI version: \$(aws --version)"
-
-# Wait for IAM credentials
-echo "Waiting for IAM credentials..."
-for i in \$(seq 1 30); do
-  if /usr/local/bin/aws sts get-caller-identity --region ${REGION} >/dev/null 2>&1; then
-    echo "IAM credentials ready (attempt \${i})"
-    break
-  fi
-  sleep 10
-done
-
-# Download and run setup-android.sh
-/usr/local/bin/aws s3 cp s3://${S3_BUCKET}/bootstrap/setup-android.sh /tmp/setup-android.sh --region ${REGION}
-chmod +x /tmp/setup-android.sh
-/tmp/setup-android.sh
-
-echo "=== Build complete \$(date) ==="
-
-# Signal success
-echo "done" | /usr/local/bin/aws s3 cp - s3://${S3_BUCKET}/${SIGNAL_KEY} --region ${REGION}
+#cloud-config
+runcmd:
+  - |
+    curl -fsSL --connect-timeout 30 --max-time 60 '${BOOTSTRAP_URL}' -o /opt/bootstrap-android.sh
+    chmod +x /opt/bootstrap-android.sh
+    export S3_BUCKET="${S3_BUCKET}"
+    export AWS_REGION="${REGION}"
+    export SIGNAL_KEY="${SIGNAL_KEY}"
+    nohup /opt/bootstrap-android.sh > /var/log/android-ami-build.log 2>&1 &
 USERDATA_EOF
 
 echo "Launching builder instance..."

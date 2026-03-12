@@ -15,7 +15,9 @@ import {
   S3Client,
   ListObjectsV2Command,
   GetObjectCommand,
+  PutObjectCommand,
 } from "@aws-sdk/client-s3";
+import { uploadToGcs, createTestMatrix, waitForTestMatrix } from "./ftl-client";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -51,6 +53,12 @@ const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID ?? "";
 const AI_PROVIDER_ENV = process.env.AI_PROVIDER ?? "claude";
 const AI_MODEL_ENV = process.env.AI_MODEL ?? "claude-sonnet-4-6";
 const AI_API_KEY_ENV = process.env.AI_API_KEY ?? "";
+const GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
+const GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW
+  ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8")
+  : "";
+const GCP_PROJECT_ID = process.env.GCP_PROJECT_ID || "";
+const GCS_BUCKET = process.env.GCS_BUCKET || "";
 
 // ---------------------------------------------------------------------------
 // SDK clients (reused across warm invocations)
@@ -81,26 +89,42 @@ function authorize(event: APIGatewayProxyEventV2): boolean {
 }
 
 function buildUserData(params: Record<string, string>): string {
-  // If agent-runner.sh is pre-installed (Packer AMI), just set env and exec.
-  // If using a bare Ubuntu AMI, bootstrap by downloading the setup script first.
+  // cloud-init cc_scripts_user on this AMI runs user-data scripts via /bin/sh
+  // (dash) regardless of shebang. Use a thin POSIX-compatible wrapper that
+  // re-execs itself under bash, so the real script gets bash features.
+  const envExports = Object.entries(params)
+    .map(([k, v]) => `export ${k}="${v}"`)
+    .join("\n");
+
   const lines = [
-    "#!/usr/bin/env bash",
+    "#!/bin/sh",
+    '# Re-exec under bash for pipefail support',
+    'if [ -z "$BASH_VERSION" ]; then exec /bin/bash "$0" "$@"; fi',
     "set -euo pipefail",
     "exec > /var/log/cloud-agent-userdata.log 2>&1",
     "",
-    ...Object.entries(params).map(([k, v]) => `export ${k}="${v}"`),
+    envExports,
     "",
-    "# Install agent-runner if not pre-baked",
-    "if [ ! -f /usr/local/bin/agent-runner.sh ]; then",
-    "  apt-get update -qq && apt-get install -y awscli git curl jq unzip xvfb ffmpeg nodejs",
+    `s3log() { aws s3 cp - "s3://${S3_BUCKET}/runs/\${RUN_ID}/userdata.log" --region "\${AWS_REGION}" < /var/log/cloud-agent-userdata.log 2>/dev/null || true; }`,
+    "trap s3log EXIT",
+    "",
+    "echo '=== userdata started ==='",
+    "echo \"RUN_ID=\${RUN_ID} REPO_URL=\${REPO_URL%%@*}(redacted)\"",
+    "",
+    "# Install agent-runner-ftl if not pre-baked",
+    "if [ ! -f /usr/local/bin/agent-runner-ftl.sh ]; then",
+    "  echo 'Installing dependencies...'",
+    "  apt-get update -qq && apt-get install -y awscli git curl jq unzip nodejs",
     "  curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq",
-    `  aws s3 cp s3://${S3_BUCKET}/bootstrap/agent-runner.sh /usr/local/bin/agent-runner.sh`,
-    "  chmod +x /usr/local/bin/agent-runner.sh",
+    `  aws s3 cp s3://${S3_BUCKET}/bootstrap/agent-runner-ftl.sh /usr/local/bin/agent-runner-ftl.sh`,
+    "  chmod +x /usr/local/bin/agent-runner-ftl.sh",
     `  aws s3 cp s3://${S3_BUCKET}/bootstrap/ai-analyzer.js /usr/local/bin/ai-analyzer.js`,
     `  aws s3 sync s3://${S3_BUCKET}/bootstrap/prompts/ /usr/local/bin/prompts/`,
     "fi",
     "",
-    "exec /usr/local/bin/agent-runner.sh",
+    "echo 'Launching agent-runner-ftl.sh...'",
+    "s3log",
+    "exec /usr/local/bin/agent-runner-ftl.sh",
   ];
   return Buffer.from(lines.join("\n")).toString("base64");
 }
@@ -334,6 +358,9 @@ interface ResultMessage {
   s3Prefix: string;
   aiReport?: string;        // S3 URI to report.md
   selectedSuites?: string;  // comma-separated suite names
+  type?: string;            // "ftl-trigger" for Firebase Test Lab messages
+  appApkKey?: string;       // S3 key for app APK (ftl-trigger)
+  testApkKey?: string;      // S3 key for test APK (ftl-trigger)
 }
 
 export async function resultsHandler(event: SQSEvent): Promise<void> {
@@ -344,6 +371,129 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
     } catch {
       console.error("Failed to parse SQS message body", record.body);
       continue;
+    }
+
+    // -----------------------------------------------------------------------
+    // Firebase Test Lab trigger — NOTE: waitForTestMatrix polls up to 30 min.
+    // The confianca-orchestrator-results Lambda must have a timeout >= 31 min.
+    // -----------------------------------------------------------------------
+    if (msg.type === "ftl-trigger") {
+      try {
+        // Mark run as testing
+        await dynamo.send(
+          new UpdateItemCommand({
+            TableName: TABLE_NAME,
+            Key: { runId: { S: msg.runId } },
+            UpdateExpression: "SET #st = :st",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: { ":st": { S: "testing" } },
+          }),
+        );
+
+        // Download APKs from S3
+        const [appApkObj, testApkObj] = await Promise.all([
+          s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: msg.appApkKey! })),
+          s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: msg.testApkKey! })),
+        ]);
+
+        // Stream S3 body into Buffer
+        async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
+          }
+          return Buffer.concat(chunks);
+        }
+
+        const [appApkBuf, testApkBuf] = await Promise.all([
+          streamToBuffer(appApkObj.Body as NodeJS.ReadableStream),
+          streamToBuffer(testApkObj.Body as NodeJS.ReadableStream),
+        ]);
+
+        // Upload APKs to GCS
+        const runPrefix = `runs/${msg.runId}`;
+        const [appApkGcs, testApkGcs] = await Promise.all([
+          uploadToGcs(GCP_SA_KEY_JSON, GCS_BUCKET, `${runPrefix}/app.apk`, appApkBuf),
+          uploadToGcs(GCP_SA_KEY_JSON, GCS_BUCKET, `${runPrefix}/test.apk`, testApkBuf),
+        ]);
+
+        // Create test matrix
+        const { testMatrixId } = await createTestMatrix(GCP_SA_KEY_JSON, GCP_PROJECT_ID, {
+          appApkGcs,
+          testApkGcs,
+          deviceModel: "Pixel2.arm",
+          apiLevel: "30",
+          timeout: "1800s",
+          resultsBucket: GCS_BUCKET,
+          resultsDir: `results/${msg.runId}`,
+        });
+
+        // Notify Telegram that FTL has started
+        await sendTelegramNotification({
+          runId: msg.runId,
+          branch: msg.branch,
+          testSuite: msg.testSuite,
+          status: `Firebase Test Lab started (matrix: ${testMatrixId})`,
+          durationSeconds: 0,
+          s3Prefix: msg.s3Prefix ?? "",
+        });
+
+        // Poll until complete (up to 30 min — Lambda timeout must be set accordingly)
+        const ftlResult = await waitForTestMatrix(
+          GCP_SA_KEY_JSON,
+          GCP_PROJECT_ID,
+          testMatrixId,
+          (state) => console.log(`[FTL] ${msg.runId} matrix state: ${state}`),
+        );
+
+        // Write ftl-results.json back to S3
+        const ftlResultsJson = JSON.stringify({ testMatrixId, ...ftlResult }, null, 2);
+        await s3.send(
+          new PutObjectCommand({
+            Bucket: S3_BUCKET,
+            Key: `runs/${msg.runId}/ftl-results.json`,
+            Body: ftlResultsJson,
+            ContentType: "application/json",
+          }),
+        );
+
+        // Final Telegram notification with pass/fail
+        const ftlStatus = ftlResult.passed ? "passed" : "failed";
+        await sendTelegramNotification({
+          runId: msg.runId,
+          branch: msg.branch,
+          testSuite: msg.testSuite,
+          status: `Firebase Test Lab ${ftlStatus}: ${ftlResult.details}`,
+          durationSeconds: 0,
+          s3Prefix: msg.s3Prefix ?? "",
+        });
+
+        // Update DynamoDB with final FTL status
+        await dynamo.send(
+          new UpdateItemCommand({
+            TableName: TABLE_NAME,
+            Key: { runId: { S: msg.runId } },
+            UpdateExpression: "SET #st = :st, finishedAt = :fa",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: {
+              ":st": { S: ftlStatus },
+              ":fa": { S: new Date().toISOString() },
+            },
+          }),
+        );
+      } catch (err) {
+        console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
+        await dynamo.send(
+          new UpdateItemCommand({
+            TableName: TABLE_NAME,
+            Key: { runId: { S: msg.runId } },
+            UpdateExpression: "SET #st = :st",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: { ":st": { S: "ftl-error" } },
+          }),
+        ).catch(() => {});
+      }
+      continue; // Do not fall through to normal result processing
     }
 
     await dynamo.send(
@@ -387,7 +537,7 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
 // Timeout Safety — EventBridge scheduled trigger (every 5 min)
 // ---------------------------------------------------------------------------
 
-const TIMEOUT_MINUTES = 30;
+const TIMEOUT_MINUTES = 90;
 
 export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
   const cutoff = new Date(

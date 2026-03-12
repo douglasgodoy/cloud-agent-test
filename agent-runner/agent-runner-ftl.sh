@@ -1,0 +1,850 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ---------------------------------------------------------------------------
+# Firebase Test Lab build-only agent runner
+# Builds APKs, delegates test execution to Firebase Test Lab via SQS trigger,
+# polls for results, and runs AI report phases.
+# ---------------------------------------------------------------------------
+
+RUN_ID=${RUN_ID:-$(date +%s)}
+REPO_URL=${REPO_URL:?REPO_URL is required}
+REPO_BRANCH=${REPO_BRANCH:-develop}
+TEST_SUITE=${TEST_SUITE:-all}
+S3_BUCKET=${S3_BUCKET:?S3_BUCKET is required}
+RESULT_QUEUE_URL=${RESULT_QUEUE_URL:-}
+AWS_REGION=${AWS_REGION:-us-east-1}
+WORK_ROOT=${WORK_ROOT:-/opt/cloud-agent}
+
+# AI configuration
+AI_PROVIDER=${AI_PROVIDER:-claude}
+AI_MODEL=${AI_MODEL:-claude-sonnet-4-6}
+AI_API_KEY=${AI_API_KEY:-}
+MAIN_BRANCH=${MAIN_BRANCH:-main}
+
+AI_ANALYZER=${AI_ANALYZER:-/usr/local/bin/ai-analyzer.js}
+SELECTED_SUITES=""
+
+# Directory layout (ARTIFACTS_DIR must be defined before AI paths)
+RUN_DIR="${WORK_ROOT}/${RUN_ID}"
+REPO_DIR="${RUN_DIR}/repo"
+ARTIFACTS_DIR="${RUN_DIR}/artifacts"
+LOGS_DIR="${ARTIFACTS_DIR}/logs"
+METADATA_FILE="${ARTIFACTS_DIR}/metadata.json"
+RESULTS_FILE="${ARTIFACTS_DIR}/results.json"
+LOG_FILE="${LOGS_DIR}/agent-runner.log"
+
+# AI artifact paths (depend on ARTIFACTS_DIR)
+AI_DIR="${ARTIFACTS_DIR}/ai"
+CONTEXT_FILE="${AI_DIR}/context.json"
+SELECTED_SUITES_FILE="${AI_DIR}/selected-suites.json"
+GENERATED_TEST_FILE="${AI_DIR}/generated-tests/ai_generated_test.dart"
+REPORT_FILE="${AI_DIR}/report.md"
+
+# FTL artifact paths
+FTL_DIR="${ARTIFACTS_DIR}/ftl"
+FTL_RESULTS_FILE="${ARTIFACTS_DIR}/ftl-results.json"
+
+START_EPOCH=$(date +%s)
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+
+# cloud-init doesn't set HOME
+export HOME="${HOME:-/root}"
+
+# ---------------------------------------------------------------------------
+# Set up logging FIRST so all install steps are visible
+# ---------------------------------------------------------------------------
+
+mkdir -p "$LOGS_DIR" "$AI_DIR" "${AI_DIR}/generated-tests" "$FTL_DIR"
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+s3_upload_log() {
+  aws s3 cp "$LOG_FILE" "s3://${S3_BUCKET}/${RUN_ID}/logs/agent-runner.log" \
+    --region "$AWS_REGION" 2>/dev/null || true
+}
+
+trap 's3_upload_log' EXIT
+
+echo "=== agent-runner-ftl.sh started $(date -u) ==="
+echo "RUN_ID=${RUN_ID} BRANCH=${REPO_BRANCH} SUITE=${TEST_SUITE}"
+echo "WORK_ROOT=${WORK_ROOT} ARTIFACTS_DIR=${ARTIFACTS_DIR}"
+s3_upload_log
+
+# ---------------------------------------------------------------------------
+# Source Android/Flutter environment from AMI (sets ANDROID_SDK_ROOT, fvm PATH)
+# ---------------------------------------------------------------------------
+
+if [ -f /etc/profile.d/android-flutter.sh ]; then
+  set +u  # profile script may reference unset vars
+  source /etc/profile.d/android-flutter.sh
+  set -u
+fi
+
+# Fallback: if profile.d didn't set paths, apply known AMI defaults
+export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-/opt/android-sdk}"
+export JAVA_HOME="${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk-amd64}"
+export PATH="/root/.pub-cache/bin:${HOME}/.pub-cache/bin:${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin:${ANDROID_SDK_ROOT}/platform-tools:${PATH}"
+
+# ---------------------------------------------------------------------------
+# Ensure Node.js 18+ is available (ai-analyzer.js needs ES modules + fetch)
+# ---------------------------------------------------------------------------
+
+install_modern_node() {
+  if command -v node >/dev/null 2>&1; then
+    local ver
+    ver=$(node --version 2>/dev/null | sed 's/v//' | cut -d. -f1)
+    if [ "${ver:-0}" -ge 18 ]; then
+      echo "[NODE] Node.js $(node --version) already available"
+      return 0
+    fi
+  fi
+  echo "[NODE] Installing Node.js 20 LTS..."
+  curl -fsSL https://deb.nodesource.com/setup_20.x | bash - 2>&1 | tail -3
+  apt-get install -y nodejs 2>&1 | tail -3
+  echo "[NODE] Installed: $(node --version 2>&1)"
+}
+
+echo "[SETUP] Installing Node.js..."
+install_modern_node
+s3_upload_log
+
+# ---------------------------------------------------------------------------
+# Ensure FVM + Flutter are available (AMI build may have failed to install)
+# ---------------------------------------------------------------------------
+
+install_fvm_flutter() {
+  if command -v fvm >/dev/null 2>&1; then
+    echo "[FVM] fvm already available: $(fvm --version 2>&1)"
+    return 0
+  fi
+  echo "[FVM] fvm not found — installing..."
+  curl -fsSL https://fvm.app/install.sh | bash 2>&1 || true
+  # FVM installer puts binary in various locations; find it
+  for p in /root/fvm/bin "$HOME/fvm/bin" /root/.pub-cache/bin "$HOME/.pub-cache/bin" /usr/local/bin "$HOME/.fvm" "$HOME/fvm-flutter/bin"; do
+    if [ -x "${p}/fvm" ]; then
+      export PATH="${p}:${PATH}"
+      echo "[FVM] Found fvm at ${p}/fvm"
+      break
+    fi
+  done
+  if ! command -v fvm >/dev/null 2>&1; then
+    # Try dart pub global activate as fallback
+    if command -v dart >/dev/null 2>&1; then
+      echo "[FVM] Trying dart pub global activate fvm..."
+      dart pub global activate fvm 2>&1
+      export PATH="$HOME/.pub-cache/bin:$PATH"
+    fi
+  fi
+  if ! command -v fvm >/dev/null 2>&1; then
+    echo "[FVM] ERROR: Could not install fvm"
+    return 1
+  fi
+  echo "[FVM] fvm version: $(fvm --version 2>&1)"
+  # Install Flutter if not cached
+  local flutter_ver="${FLUTTER_VERSION:-3.29.2}"
+  if ! fvm list 2>/dev/null | grep -q "${flutter_ver}"; then
+    echo "[FVM] Installing Flutter ${flutter_ver} (this may take several minutes)..."
+    fvm install "${flutter_ver}" --skip-pub-get 2>&1
+  fi
+  fvm global "${flutter_ver}" 2>&1
+  echo "[FVM] Flutter setup complete"
+}
+
+echo "[SETUP] Installing FVM + Flutter..."
+install_fvm_flutter
+s3_upload_log
+
+echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-not set}"
+echo "PATH=${PATH}"
+echo "node: $(node --version 2>&1 || echo 'not found')"
+echo "aws: $(aws --version 2>&1 || echo 'not found')"
+echo "git: $(git --version 2>&1 || echo 'not found')"
+echo "fvm: $(fvm --version 2>&1 || echo 'not found')"
+echo "yq: $(yq --version 2>&1 || echo 'not found')"
+s3_upload_log
+
+# ---------------------------------------------------------------------------
+# Telegram status updates (best-effort, never fails the build)
+# ---------------------------------------------------------------------------
+
+notify_telegram() {
+  local text="$1"
+  if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+    return
+  fi
+  curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -n --arg chat_id "$TELEGRAM_CHAT_ID" --arg text "$text" \
+      '{chat_id: $chat_id, text: $text, parse_mode: "Markdown", disable_web_page_preview: true}')" \
+    >/dev/null 2>&1 || true
+}
+
+# ---------------------------------------------------------------------------
+# IMDS helpers
+# ---------------------------------------------------------------------------
+
+get_imds_token() {
+  curl -fsSL -X PUT 'http://169.254.169.254/latest/api/token' \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' || true
+}
+
+instance_metadata() {
+  local path="$1"
+  local token
+
+  token=$(get_imds_token)
+  if [ -n "$token" ]; then
+    curl -fsSL -H "X-aws-ec2-metadata-token: $token" \
+      "http://169.254.169.254/latest/meta-data/${path}" || true
+    return
+  fi
+
+  curl -fsSL "http://169.254.169.254/latest/meta-data/${path}" || true
+}
+
+# ---------------------------------------------------------------------------
+# Repo
+# ---------------------------------------------------------------------------
+
+clone_repo() {
+  rm -rf "$REPO_DIR"
+  git clone --branch "$REPO_BRANCH" --depth 1 "$REPO_URL" "$REPO_DIR"
+
+  # .cloud-agent.yml commands may reference the repo by name (e.g. "cd confianca-app").
+  # Extract repo name from URL and create a symlink so those commands work.
+  local repo_name
+  repo_name=$(basename "$REPO_URL" .git)
+  if [ -n "$repo_name" ] && [ "$repo_name" != "repo" ]; then
+    ln -sfn "$REPO_DIR" "${RUN_DIR}/${repo_name}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Config — reads .cloud-agent.yml via yq
+# ---------------------------------------------------------------------------
+
+CONFIG_FILE=""
+SETUP_CMD=""
+TEST_CMD=""
+
+read_config() {
+  CONFIG_FILE="${REPO_DIR}/.cloud-agent.yml"
+
+  if [ ! -f "$CONFIG_FILE" ]; then
+    echo "ERROR: .cloud-agent.yml not found in repo root"
+    exit 1
+  fi
+
+  SETUP_CMD=$(yq -r '.setup // ""' "$CONFIG_FILE")
+
+  # Try suite-specific command first, fall back to generic .test
+  TEST_CMD=$(yq -r ".suites.\"${TEST_SUITE}\" // .test // \"\"" "$CONFIG_FILE")
+
+  if [ -z "$TEST_CMD" ]; then
+    echo "ERROR: No test command found in .cloud-agent.yml (checked .suites.${TEST_SUITE} and .test)"
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# AI phases
+# ---------------------------------------------------------------------------
+
+collect_context() {
+  if [ ! -f "$AI_ANALYZER" ]; then
+    echo "[AI] ai-analyzer.js not found at ${AI_ANALYZER} -- skipping AI phases"
+    return
+  fi
+  notify_telegram "🔍 *Collecting change context*
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" \
+    node "$AI_ANALYZER" collect-context \
+    --repo-dir "$REPO_DIR" \
+    --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$CONTEXT_FILE" ]; then
+    local n
+    n=$(jq -r '.git.changedFiles | length' "$CONTEXT_FILE" 2>/dev/null || echo "?")
+    notify_telegram "✅ *Context collected* (${n} changed files)
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+ai_select_suites() {
+  if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
+  notify_telegram "🧠 *AI selecting test suites*
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
+    node "$AI_ANALYZER" select-suites \
+    --context "$CONTEXT_FILE" \
+    --config "${REPO_DIR}/.cloud-agent.yml" \
+    --output "$SELECTED_SUITES_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$SELECTED_SUITES_FILE" ]; then
+    SELECTED_SUITES=$(jq -r '.selectedSuites | join(",")' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
+    local reason
+    reason=$(jq -r '.reasoning' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
+    notify_telegram "✅ *Suites selected:* \`${SELECTED_SUITES:-all}\`
+_${reason}_
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+ai_generate_tests() {
+  if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
+  notify_telegram "✍️ *AI generating Dart integration test*
+*Run ID:* \`${RUN_ID}\`"
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
+    node "$AI_ANALYZER" generate-tests \
+    --context "$CONTEXT_FILE" \
+    --repo-dir "$REPO_DIR" \
+    --output "$GENERATED_TEST_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$GENERATED_TEST_FILE" ]; then
+    local dest="${REPO_DIR}/integration_test/ai_generated/"
+    mkdir -p "$dest"
+    cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
+    notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+ai_generate_report() {
+  if [ ! -f "$AI_ANALYZER" ]; then return; fi
+  notify_telegram "📊 *AI analyzing test results*
+*Run ID:* \`${RUN_ID}\`"
+
+  # Use ftl-results.json as the results source instead of test.log
+  local results_source="${FTL_RESULTS_FILE}"
+  if [ ! -f "$results_source" ]; then
+    results_source="${LOGS_DIR}/test.log"
+  fi
+
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
+    node "$AI_ANALYZER" analyze-report \
+    --context "$CONTEXT_FILE" \
+    --results "$results_source" \
+    --output "$REPORT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
+
+  if [ -f "$REPORT_FILE" ]; then
+    local preview
+    preview=$(head -c 500 "$REPORT_FILE")
+    notify_telegram "📋 *AI Test Report*
+${preview}
+*Run ID:* \`${RUN_ID}\`"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Setup execution (for flutter pub get and similar pre-build steps)
+# ---------------------------------------------------------------------------
+
+run_setup() {
+  if [ -z "$SETUP_CMD" ]; then
+    echo "No setup command configured — skipping."
+    return
+  fi
+
+  echo "=== Running setup ==="
+  # Run from RUN_DIR so "cd <repo-name>" in config works via symlink
+  (cd "$RUN_DIR" && bash -c "$SETUP_CMD") 2>&1 | tee "${LOGS_DIR}/setup.log"
+  local rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ]; then
+    echo "Setup failed with exit code $rc"
+    return "$rc"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# APK build
+# ---------------------------------------------------------------------------
+
+build_apks() {
+  echo "[STEP] Building APKs for Firebase Test Lab..."
+  notify_telegram "🔨 *Building APKs*
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
+
+  # Resolve integration test target file
+  local integration_test_file="integration_test/app_test.dart"
+  if [ -n "$SELECTED_SUITES" ]; then
+    # Use the first selected suite's test file as target
+    local suite
+    suite=$(echo "$SELECTED_SUITES" | cut -d, -f1)
+    local suite_cmd
+    suite_cmd=$(yq -r ".suites.\"${suite}\" // \"\"" "$CONFIG_FILE")
+    if [ -n "$suite_cmd" ]; then
+      local test_file
+      test_file=$(echo "$suite_cmd" | grep -oP 'integration_test/\S+\.dart' || echo "")
+      if [ -n "$test_file" ]; then
+        integration_test_file="$test_file"
+      fi
+    fi
+  fi
+
+  echo "[BUILD] Target integration test file: ${integration_test_file}"
+
+  # pub get first
+  (cd "$REPO_DIR" && fvm flutter pub get) 2>&1 | tee "${LOGS_DIR}/pub-get.log"
+
+  # Build app APK with integration test target embedded via flutter build.
+  # This is critical: flutter build apk --target=<test> embeds the Dart test code
+  # as the entry point. Using gradlew -Ptarget alone does NOT work reliably.
+  echo "[BUILD] Building app APK with integration test target..."
+  (cd "$REPO_DIR" && fvm flutter build apk --debug --flavor dev \
+    --target="${integration_test_file}") \
+    2>&1 | tee "${LOGS_DIR}/flutter-build.log"
+
+  # Build test APK (thin instrumentation runner with MainActivityTest.java)
+  if [ -f "$REPO_DIR/android/gradlew" ]; then
+    echo "[BUILD] Building test APK via gradlew..."
+    (cd "$REPO_DIR/android" && ./gradlew app:assembleDevDebugAndroidTest \
+      --no-daemon) \
+      2>&1 | tee "${LOGS_DIR}/build-test.log"
+  else
+    echo "ERROR: gradlew not found after flutter build"
+    exit 1
+  fi
+
+  # Find APKs — prefer dev flavor, fall back to any flavor
+  APP_APK=$(find "$REPO_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
+  [ -z "$APP_APK" ] && APP_APK=$(find "$REPO_DIR/build/app/outputs/apk" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
+  TEST_APK=$(find "$REPO_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*androidTest*.apk" -type f | head -1)
+  [ -z "$TEST_APK" ] && TEST_APK=$(find "$REPO_DIR/build/app/outputs/apk" -name "*androidTest*.apk" -type f | head -1)
+
+  if [ ! -f "$APP_APK" ]; then
+    echo "ERROR: App APK not found at ${APP_APK} — build failed"
+    exit 1
+  fi
+  if [ ! -f "$TEST_APK" ]; then
+    echo "ERROR: Test APK not found at ${TEST_APK} — build failed"
+    exit 1
+  fi
+
+  echo "[BUILD] App APK: $(du -sh "$APP_APK" | cut -f1)"
+  echo "[BUILD] Test APK: $(du -sh "$TEST_APK" | cut -f1)"
+  notify_telegram "✅ *APKs built successfully*
+*Run ID:* \`${RUN_ID}\`"
+}
+
+# These variables are populated by build_apks() and used by upload_apks() and send_ftl_trigger()
+APP_APK=""
+TEST_APK=""
+
+upload_apks() {
+  echo "[STEP] Uploading APKs to S3..."
+  aws s3 cp "$APP_APK" \
+    "s3://${S3_BUCKET}/${RUN_ID}/apk/app-debug.apk" \
+    --region "$AWS_REGION"
+  aws s3 cp "$TEST_APK" \
+    "s3://${S3_BUCKET}/${RUN_ID}/apk/app-debug-androidTest.apk" \
+    --region "$AWS_REGION"
+  echo "[STEP] APKs uploaded to s3://${S3_BUCKET}/${RUN_ID}/apk/"
+}
+
+# ---------------------------------------------------------------------------
+# FTL trigger + polling
+# ---------------------------------------------------------------------------
+
+send_ftl_trigger() {
+  if [ -z "$RESULT_QUEUE_URL" ]; then
+    echo "[FTL] RESULT_QUEUE_URL not set — cannot send FTL trigger"
+    exit 1
+  fi
+
+  echo "[STEP] Signaling Lambda to trigger Firebase Test Lab..."
+  local ftl_request
+  ftl_request=$(jq -n \
+    --arg type "ftl-trigger" \
+    --arg runId "$RUN_ID" \
+    --arg appApkKey "${RUN_ID}/apk/app-debug.apk" \
+    --arg testApkKey "${RUN_ID}/apk/app-debug-androidTest.apk" \
+    --arg selectedSuites "${SELECTED_SUITES:-all}" \
+    --arg branch "$REPO_BRANCH" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
+    '{type: $type, runId: $runId, appApkKey: $appApkKey, testApkKey: $testApkKey, selectedSuites: $selectedSuites, branch: $branch, testSuite: $testSuite, s3Prefix: $s3Prefix}')
+
+  aws sqs send-message \
+    --queue-url "$RESULT_QUEUE_URL" \
+    --message-body "$ftl_request" \
+    --region "$AWS_REGION" >/dev/null
+
+  notify_telegram "🚀 *Firebase Test Lab triggered*
+*Suites:* \`${SELECTED_SUITES:-all}\`
+*Run ID:* \`${RUN_ID}\`"
+}
+
+poll_ftl_results() {
+  echo "[STEP] Waiting for Firebase Test Lab results..."
+  local ftl_results_s3_key="runs/${RUN_ID}/ftl-results.json"
+  local ftl_timeout=1800  # 30 min
+  local ftl_elapsed=0
+
+  while [ "$ftl_elapsed" -lt "$ftl_timeout" ]; do
+    if aws s3 cp \
+        "s3://${S3_BUCKET}/${ftl_results_s3_key}" \
+        "$FTL_RESULTS_FILE" \
+        --region "$AWS_REGION" 2>/dev/null; then
+      echo "[FTL] Results received after ${ftl_elapsed}s"
+      break
+    fi
+    sleep 30
+    ftl_elapsed=$((ftl_elapsed + 30))
+    echo "[FTL] Waiting for results... (${ftl_elapsed}s elapsed)"
+    s3_upload_log
+  done
+
+  if [ ! -f "$FTL_RESULTS_FILE" ]; then
+    echo "ERROR: FTL results not received after ${ftl_timeout}s — timeout"
+    notify_telegram "❌ *Firebase Test Lab timeout*
+*Run ID:* \`${RUN_ID}\`
+Results not received after 30 minutes."
+    exit 1
+  fi
+
+  local ftl_state
+  ftl_state=$(jq -r '.state // "UNKNOWN"' "$FTL_RESULTS_FILE" 2>/dev/null || echo "UNKNOWN")
+  local ftl_passed
+  ftl_passed=$(jq -r '.passed // false' "$FTL_RESULTS_FILE" 2>/dev/null || echo "false")
+  local ftl_details
+  ftl_details=$(jq -r '.details // ""' "$FTL_RESULTS_FILE" 2>/dev/null || echo "")
+
+  echo "[FTL] State: ${ftl_state} | Passed: ${ftl_passed}"
+  echo "[FTL] Details: ${ftl_details}"
+  notify_telegram "$([ "$ftl_passed" = "true" ] && echo "✅" || echo "❌") *FTL tests ${ftl_passed:+passed}$([ "$ftl_passed" != "true" ] && echo "failed")*
+*State:* \`${ftl_state}\`
+*Details:* ${ftl_details}
+*Run ID:* \`${RUN_ID}\`"
+}
+
+download_ftl_artifacts() {
+  local ftl_gcs_dir
+  ftl_gcs_dir=$(jq -r '.gcsResultsDir // ""' "$FTL_RESULTS_FILE" 2>/dev/null || echo "")
+
+  if [ -n "$ftl_gcs_dir" ] && command -v gsutil >/dev/null 2>&1; then
+    echo "[FTL] Downloading artifacts from ${ftl_gcs_dir}..."
+    gsutil -m cp -r "${ftl_gcs_dir}*" "$FTL_DIR" 2>/dev/null || true
+    echo "[FTL] Artifacts downloaded to ${FTL_DIR}"
+  else
+    echo "[FTL] gsutil not available or no GCS dir — skipping artifact download"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Process helpers
+# ---------------------------------------------------------------------------
+
+stop_process() {
+  local pid="$1"
+  local signal="${2:-TERM}"
+
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "-$signal" "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Results & artifacts
+# ---------------------------------------------------------------------------
+
+write_results() {
+  local exit_code="$1"
+  local duration
+  local finished_at
+  local status
+  local instance_id
+
+  duration=$(( $(date +%s) - START_EPOCH ))
+  finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  status="failed"
+  if [ "$exit_code" -eq 0 ]; then
+    status="completed"
+  fi
+
+  instance_id=$(instance_metadata instance-id)
+
+  jq -n \
+    --arg runId "$RUN_ID" \
+    --arg branch "$REPO_BRANCH" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg startedAt "$STARTED_AT" \
+    --arg finishedAt "$finished_at" \
+    --arg status "$status" \
+    --arg instanceId "$instance_id" \
+    --argjson durationSeconds "$duration" \
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, startedAt: $startedAt, finishedAt: $finishedAt, status: $status, instanceId: $instanceId, durationSeconds: $durationSeconds}' > "$METADATA_FILE"
+
+  jq -n \
+    --arg runId "$RUN_ID" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg status "$status" \
+    --argjson exitCode "$exit_code" \
+    '{runId: $runId, testSuite: $testSuite, status: $status, exitCode: $exitCode}' > "$RESULTS_FILE"
+}
+
+upload_artifacts() {
+  aws s3 sync "$ARTIFACTS_DIR" "s3://${S3_BUCKET}/${RUN_ID}/" --region "$AWS_REGION"
+}
+
+send_result() {
+  local exit_code="$1"
+  local duration
+  local finished_at
+  local status
+  local message_body
+
+  if [ -z "$RESULT_QUEUE_URL" ]; then
+    return
+  fi
+
+  duration=$(( $(date +%s) - START_EPOCH ))
+  finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  status="failed"
+  if [ "$exit_code" -eq 0 ]; then
+    status="completed"
+  fi
+
+  message_body=$(jq -n \
+    --arg runId "$RUN_ID" \
+    --arg branch "$REPO_BRANCH" \
+    --arg testSuite "$TEST_SUITE" \
+    --arg status "$status" \
+    --arg finishedAt "$finished_at" \
+    --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
+    --arg selectedSuites "${SELECTED_SUITES:-all}" \
+    --arg aiReport "s3://${S3_BUCKET}/${RUN_ID}/ai/report.md" \
+    --argjson durationSeconds "$duration" \
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix, selectedSuites: $selectedSuites, aiReport: $aiReport}')
+
+  aws sqs send-message \
+    --queue-url "$RESULT_QUEUE_URL" \
+    --message-body "$message_body" \
+    --region "$AWS_REGION" >/dev/null
+}
+
+terminate_instance() {
+  local instance_id
+
+  instance_id=$(instance_metadata instance-id)
+  if [ -n "$instance_id" ]; then
+    aws ec2 terminate-instances --instance-ids "$instance_id" --region "$AWS_REGION" >/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Finalize — cleanup, upload, report, terminate
+# ---------------------------------------------------------------------------
+
+finalize() {
+  local exit_code="$1"
+  local duration
+  local status_emoji
+
+  set +e
+  trap - EXIT
+
+  # Upload log immediately so we have diagnostics even if finalize fails
+  echo "=== finalize called with exit_code=${exit_code} ==="
+  s3_upload_log
+
+  duration=$(( $(date +%s) - START_EPOCH ))
+  if [ "$exit_code" -eq 0 ]; then
+    status_emoji="✅ completed"
+  else
+    status_emoji="❌ failed (exit code: ${exit_code})"
+  fi
+
+  # c5.2xlarge = $0.34/hr (build-only, much cheaper than c5.metal)
+  local cost
+  cost=$(echo "scale=4; ${duration} * 0.34 / 3600" | bc)
+
+  notify_telegram "🏁 *Build + FTL run finished*
+*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
+*Status:* ${status_emoji}
+*Duration:* $((duration / 60))m $((duration % 60))s
+*Estimated build cost:* \$${cost}
+*Run ID:* \`${RUN_ID}\`
+
+⬆️ Uploading artifacts..."
+
+  write_results "$exit_code"
+  upload_artifacts
+  send_result "$exit_code"
+  terminate_instance
+  exit "$exit_code"
+}
+
+# Replace early log-only trap with full finalize trap
+trap 'finalize "$?"' EXIT
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+notify_telegram "📦 *Cloning repo (FTL build mode)*
+*Branch:* ${REPO_BRANCH}
+*Suite:* ${TEST_SUITE}
+*Run ID:* \`${RUN_ID}\`"
+
+echo "[STEP] clone_repo"
+clone_repo
+echo "[STEP] clone_repo done"
+s3_upload_log
+
+# Download env config files (gitignored, needed at build time)
+echo "[STEP] download_env_configs"
+for env_file in .env.dev.json .env.hml.json .env.prod.json; do
+  if aws s3 cp "s3://${S3_BUCKET}/bootstrap/${env_file}" "${REPO_DIR}/${env_file}" --region "$AWS_REGION" 2>/dev/null; then
+    echo "[ENV] Downloaded ${env_file}"
+  else
+    echo "[ENV] ${env_file} not found in S3 — skipping"
+  fi
+done
+# Download google-services.json per flavor (gitignored, needed for Firebase)
+for flavor in dev hml prod; do
+  local_dest="${REPO_DIR}/android/app/src/${flavor}/google-services.json"
+  mkdir -p "$(dirname "$local_dest")"
+  if aws s3 cp "s3://${S3_BUCKET}/bootstrap/google-services-${flavor}.json" "$local_dest" --region "$AWS_REGION" 2>/dev/null; then
+    echo "[ENV] Downloaded google-services.json for ${flavor}"
+  else
+    echo "[ENV] google-services-${flavor}.json not found in S3 — skipping"
+  fi
+done
+s3_upload_log
+
+# Patch build.gradle to fix androidTest dependency version conflicts.
+# Flutter's integration_test plugin provides androidx.test:runner and espresso-core
+# at versions matching the main classpath. Explicit androidTestImplementation lines
+# requesting newer versions (e.g. 1.5.2 vs 1.2.0) cause Gradle consistent-resolution
+# failures. Removing them lets integration_test's transitive deps satisfy everything.
+echo "[PATCH] Fixing androidTest dependency conflicts in build.gradle..."
+if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
+  sed -i '/androidTestImplementation.*androidx\.test:runner/d' "$REPO_DIR/android/app/build.gradle"
+  sed -i '/androidTestImplementation.*androidx\.test\.espresso:espresso-core/d' "$REPO_DIR/android/app/build.gradle"
+  echo "[PATCH] Removed explicit androidTestImplementation deps (using integration_test transitive deps)"
+fi
+
+# Inject MainActivityTest.java if missing — required for FTL instrumentation tests.
+# FlutterTestRunner bridges AndroidJUnitRunner → Flutter engine so the embedded Dart
+# integration test code actually executes. Without this class, FTL finds 0 test cases.
+echo "[PATCH] Ensuring MainActivityTest.java exists for FTL..."
+MAIN_ACTIVITY=$(find "$REPO_DIR/android/app/src/main" -name "MainActivity.*" -type f | head -1)
+if [ -n "$MAIN_ACTIVITY" ]; then
+  # Extract Java/Kotlin package from the existing MainActivity source
+  APP_PACKAGE=$(grep -oP '^\s*package\s+\K[\w.]+' "$MAIN_ACTIVITY" | head -1)
+  echo "[PATCH] Detected app package: ${APP_PACKAGE}"
+  TEST_DIR="$REPO_DIR/android/app/src/androidTest/java/$(echo "$APP_PACKAGE" | tr '.' '/')"
+  if [ ! -f "$TEST_DIR/MainActivityTest.java" ]; then
+    mkdir -p "$TEST_DIR"
+    cat > "$TEST_DIR/MainActivityTest.java" <<JAVAEOF
+package ${APP_PACKAGE};
+
+import androidx.test.rule.ActivityTestRule;
+import dev.flutter.plugins.integration_test.FlutterTestRunner;
+import org.junit.Rule;
+import org.junit.runner.RunWith;
+
+@RunWith(FlutterTestRunner.class)
+public class MainActivityTest {
+    @Rule
+    public ActivityTestRule<MainActivity> rule =
+            new ActivityTestRule<>(MainActivity.class, true, false);
+}
+JAVAEOF
+    echo "[PATCH] Created MainActivityTest.java at ${TEST_DIR}"
+  else
+    echo "[PATCH] MainActivityTest.java already exists"
+  fi
+else
+  echo "[PATCH] WARNING: Could not find MainActivity — cannot create test class"
+fi
+
+# Ensure build.gradle has testInstrumentationRunner (needed for FTL)
+if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
+  if ! grep -q 'testInstrumentationRunner' "$REPO_DIR/android/app/build.gradle"; then
+    echo "[PATCH] Adding testInstrumentationRunner to build.gradle..."
+    sed -i '/defaultConfig\s*{/a\        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"' \
+      "$REPO_DIR/android/app/build.gradle"
+    echo "[PATCH] Added testInstrumentationRunner"
+  else
+    echo "[PATCH] testInstrumentationRunner already configured"
+  fi
+fi
+s3_upload_log
+
+echo "[STEP] read_config"
+read_config
+echo "[STEP] read_config done — SETUP_CMD=$(echo "$SETUP_CMD" | head -1) TEST_CMD=$(echo "$TEST_CMD" | head -1)"
+s3_upload_log
+
+# AI Phase 1: understand the changes
+echo "[STEP] collect_context"
+collect_context
+echo "[STEP] ai_select_suites"
+ai_select_suites
+echo "[STEP] ai_generate_tests"
+ai_generate_tests
+s3_upload_log
+
+# Run any pre-build setup (e.g. flutter pub get, code generation)
+notify_telegram "⚙️ *Running setup*
+*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`
+\`\`\`
+${SETUP_CMD:-no setup configured}
+\`\`\`"
+
+echo "[STEP] run_setup"
+run_setup
+echo "[STEP] run_setup done"
+s3_upload_log
+
+# Build APKs (app + instrumentation test)
+echo "[STEP] build_apks"
+build_apks
+echo "[STEP] build_apks done"
+s3_upload_log
+
+# Upload APKs to S3 for Lambda to pick up and transfer to GCS
+echo "[STEP] upload_apks"
+upload_apks
+echo "[STEP] upload_apks done"
+s3_upload_log
+
+# Send SQS message to trigger Firebase Test Lab via Lambda
+echo "[STEP] send_ftl_trigger"
+send_ftl_trigger
+echo "[STEP] send_ftl_trigger done"
+s3_upload_log
+
+# Wait for FTL to complete (Lambda writes ftl-results.json to S3)
+echo "[STEP] poll_ftl_results"
+poll_ftl_results
+echo "[STEP] poll_ftl_results done"
+s3_upload_log
+
+# Download FTL artifacts (video, logs, XML) if gsutil is available
+echo "[STEP] download_ftl_artifacts"
+download_ftl_artifacts
+echo "[STEP] download_ftl_artifacts done"
+s3_upload_log
+
+# AI Phase 2: generate report from FTL results
+echo "[STEP] ai_generate_report"
+ai_generate_report
+echo "[STEP] ai_generate_report done"
+s3_upload_log
+
+# Determine exit code from FTL results
+FTL_PASSED=$(jq -r '.passed // false' "$FTL_RESULTS_FILE" 2>/dev/null || echo "false")
+if [ "$FTL_PASSED" = "true" ]; then
+  exit 0
+else
+  exit 1
+fi
