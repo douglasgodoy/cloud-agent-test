@@ -211,14 +211,10 @@ instance_metadata() {
 
 clone_repo() {
   rm -rf "$REPO_DIR"
-  # Fetch enough history so collect_context can diff against MAIN_BRANCH.
-  # --depth 1 leaves no comparison base → AI context sees 0 changed files.
-  git clone --branch "$REPO_BRANCH" --depth 100 "$REPO_URL" "$REPO_DIR"
-
-  # Fetch the main branch tip so git diff $MAIN_BRANCH..HEAD works inside
-  # a shallow clone. Without this, ai-analyzer collect-context has nothing
-  # to compare against and produces empty change lists.
-  (cd "$REPO_DIR" && git fetch origin "$MAIN_BRANCH" --depth 100 2>/dev/null || true)
+  # --no-single-branch fetches all branch tips so git can find the merge-base
+  # between REPO_BRANCH and MAIN_BRANCH. Without it, shallow clones create
+  # disconnected histories and `git diff origin/main...HEAD` returns nothing.
+  git clone --branch "$REPO_BRANCH" --depth 100 --no-single-branch "$REPO_URL" "$REPO_DIR"
 
   # .cloud-agent.yml commands may reference the repo by name (e.g. "cd confianca-app").
   # Extract repo name from URL and create a symlink so those commands work.
