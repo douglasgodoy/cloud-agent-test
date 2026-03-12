@@ -4,6 +4,7 @@ import { URL } from "url";
 
 const TESTING_API = "https://testing.googleapis.com/v1";
 const STORAGE_API = "https://storage.googleapis.com/upload/storage/v1";
+const STORAGE_READ_API = "https://storage.googleapis.com/storage/v1";
 
 interface GcpAuth {
   accessToken: string;
@@ -83,6 +84,59 @@ function httpGet(url: string, headers: Record<string, string>): Promise<string> 
     req.on("error", reject);
     req.end();
   });
+}
+
+function httpGetBuffer(url: string, headers: Record<string, string>): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const req = request({
+      hostname: u.hostname,
+      path: u.pathname + u.search,
+      method: "GET",
+      headers,
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => res.statusCode && res.statusCode >= 400
+        ? reject(new Error(`HTTP ${res.statusCode}: ${Buffer.concat(chunks).toString()}`))
+        : resolve(Buffer.concat(chunks)));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+// List objects in a GCS bucket under a given prefix
+export async function listGcsObjects(
+  saKeyJson: string, bucket: string, prefix: string
+): Promise<string[]> {
+  const token = await getAccessToken(saKeyJson);
+  const names: string[] = [];
+  let pageToken = "";
+  do {
+    const pt = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const resp = await httpGet(
+      `${STORAGE_READ_API}/b/${bucket}/o?prefix=${encodeURIComponent(prefix)}&maxResults=200${pt}`,
+      { Authorization: `Bearer ${token}` },
+    );
+    const data = JSON.parse(resp);
+    for (const item of data.items || []) {
+      names.push(item.name);
+    }
+    pageToken = data.nextPageToken || "";
+  } while (pageToken);
+  return names;
+}
+
+// Download a single object from GCS as a Buffer
+export async function downloadGcsObject(
+  saKeyJson: string, bucket: string, objectName: string
+): Promise<Buffer> {
+  const token = await getAccessToken(saKeyJson);
+  return httpGetBuffer(
+    `${STORAGE_READ_API}/b/${bucket}/o/${encodeURIComponent(objectName)}?alt=media`,
+    { Authorization: `Bearer ${token}` },
+  );
 }
 
 // Upload APK to GCS

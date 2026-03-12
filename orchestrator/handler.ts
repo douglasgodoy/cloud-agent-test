@@ -17,7 +17,7 @@ import {
   GetObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import { uploadToGcs, createTestMatrix, waitForTestMatrix } from "./ftl-client";
+import { uploadToGcs, createTestMatrix, waitForTestMatrix, listGcsObjects, downloadGcsObject } from "./ftl-client";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -456,6 +456,34 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
             ContentType: "application/json",
           }),
         );
+
+        // Download FTL artifacts from GCS and mirror to S3
+        try {
+          const gcsPrefix = `results/${msg.runId}/`;
+          const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
+          // Filter to useful artifacts (logcat, XML results, instrumentation output) — skip large binaries
+          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml)$/;
+          const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
+          console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
+
+          for (const objName of artifacts) {
+            try {
+              const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
+              // Strip the results/{runId}/ prefix, keep device path + filename
+              const relPath = objName.replace(gcsPrefix, "");
+              await s3.send(new PutObjectCommand({
+                Bucket: S3_BUCKET,
+                Key: `runs/${msg.runId}/ftl-artifacts/${relPath}`,
+                Body: buf,
+              }));
+              console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
+            } catch (dlErr) {
+              console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
+            }
+          }
+        } catch (artifactErr) {
+          console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);
+        }
 
         // Final Telegram notification with pass/fail
         const ftlStatus = ftlResult.passed ? "passed" : "failed";

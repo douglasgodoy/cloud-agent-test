@@ -729,6 +729,16 @@ if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
   sed -i '/androidTestImplementation.*androidx\.test:runner/d' "$REPO_DIR/android/app/build.gradle"
   sed -i '/androidTestImplementation.*androidx\.test\.espresso:espresso-core/d' "$REPO_DIR/android/app/build.gradle"
   echo "[PATCH] Removed explicit androidTestImplementation deps (using integration_test transitive deps)"
+
+  # Ensure integration_test project dep is present — this bundles FlutterTestRunner
+  # into the test APK. Without it, the test APK has MainActivityTest but no runner,
+  # so AndroidJUnitRunner finds 0 test classes.
+  if ! grep -q "androidTestImplementation project(':integration_test')" "$REPO_DIR/android/app/build.gradle"; then
+    sed -i '/dependencies\s*{/a\    androidTestImplementation project('"'"':integration_test'"'"')' "$REPO_DIR/android/app/build.gradle"
+    echo "[PATCH] Added androidTestImplementation project(':integration_test')"
+  else
+    echo "[PATCH] androidTestImplementation project(':integration_test') already present"
+  fi
 fi
 
 # Inject MainActivityTest.java if missing — required for FTL instrumentation tests.
