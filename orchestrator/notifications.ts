@@ -142,6 +142,54 @@ export async function sendTelegramNotification(
   await sendTelegramMessage(text);
 }
 
+export async function sendTelegramVideo(
+  video: Buffer,
+  caption: string,
+): Promise<void> {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return;
+
+  const boundary = `----FormBoundary${Date.now().toString(36)}`;
+  const parts: Buffer[] = [];
+
+  // chat_id field
+  parts.push(Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${TELEGRAM_CHAT_ID}\r\n`,
+  ));
+  // caption field
+  parts.push(Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n${caption}\r\n`,
+  ));
+  // parse_mode field
+  parts.push(Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="parse_mode"\r\n\r\nMarkdown\r\n`,
+  ));
+  // video file
+  parts.push(Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="test-recording.mp4"\r\nContent-Type: video/mp4\r\n\r\n`,
+  ));
+  parts.push(video);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`));
+
+  const body = Buffer.concat(parts);
+
+  try {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo`,
+      {
+        method: "POST",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body,
+      },
+    );
+    if (!resp.ok) {
+      const text = await resp.text();
+      console.error(`Telegram sendVideo failed: ${resp.status} ${text}`);
+    }
+  } catch (err) {
+    console.error("Telegram sendVideo error:", err);
+  }
+}
+
 export async function sendConcurrencyWarning(params: {
   activeCount: number;
   branch: string;

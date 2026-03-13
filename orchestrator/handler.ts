@@ -22,6 +22,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
 import {
   sendTelegramNotification,
+  sendTelegramVideo,
   sendLaunchNotification,
   sendConcurrencyWarning,
   sendTimeoutAlert,
@@ -53,6 +54,11 @@ const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID ?? "";
 const AI_PROVIDER_ENV = process.env.AI_PROVIDER ?? "claude";
 const AI_MODEL_ENV = process.env.AI_MODEL ?? "claude-sonnet-4-6";
 const AI_API_KEY_ENV = process.env.AI_API_KEY ?? "";
+const E2E_TEST_CPF = process.env.E2E_TEST_CPF ?? "";
+const E2E_TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? "";
+const E2E_TEST_DOB = process.env.E2E_TEST_DOB ?? "";
+const E2E_TEST_PHONE = process.env.E2E_TEST_PHONE ?? "";
+const PROJECT_SUBDIR = process.env.PROJECT_SUBDIR ?? "";
 const GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
 const GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW
   ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8")
@@ -227,6 +233,11 @@ async function dispatchHandler(
     AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
     AI_API_KEY: AI_API_KEY_ENV,
     MAIN_BRANCH: body.main_branch ?? "main",
+    E2E_TEST_CPF,
+    E2E_TEST_PASSWORD,
+    E2E_TEST_DOB,
+    E2E_TEST_PHONE,
+    PROJECT_SUBDIR,
   });
 
   const runParams: RunInstancesCommandInput = {
@@ -461,11 +472,12 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
         try {
           const gcsPrefix = `results/${msg.runId}/`;
           const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
-          // Filter to useful artifacts (logcat, XML results, instrumentation output) — skip large binaries
-          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml)$/;
+          // Filter to useful artifacts (logcat, XML results, instrumentation output, video)
+          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
           const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
           console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
 
+          let videoBuffer: Buffer | null = null;
           for (const objName of artifacts) {
             try {
               const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
@@ -477,9 +489,25 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
                 Body: buf,
               }));
               console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
+              if (objName.endsWith("video.mp4")) {
+                videoBuffer = buf;
+              }
             } catch (dlErr) {
               console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
             }
+          }
+
+          // Send test recording video to Telegram
+          if (videoBuffer) {
+            const passed = ftlResult.passed;
+            const emoji = passed ? "✅" : "❌";
+            const caption = [
+              `${emoji} *FTL Test Recording*`,
+              `*Branch:* ${msg.branch} | *Suite:* ${msg.testSuite}`,
+              `*Run ID:* \`${msg.runId}\``,
+            ].join("\n");
+            console.log(`[FTL] Sending video to Telegram (${videoBuffer.length} bytes)`);
+            await sendTelegramVideo(videoBuffer, caption);
           }
         } catch (artifactErr) {
           console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);

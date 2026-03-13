@@ -21,6 +21,7 @@ AI_PROVIDER=${AI_PROVIDER:-claude}
 AI_MODEL=${AI_MODEL:-claude-sonnet-4-6}
 AI_API_KEY=${AI_API_KEY:-}
 MAIN_BRANCH=${MAIN_BRANCH:-main}
+PROJECT_SUBDIR=${PROJECT_SUBDIR:-}
 
 AI_ANALYZER=${AI_ANALYZER:-/usr/local/bin/ai-analyzer.js}
 SELECTED_SUITES=""
@@ -28,6 +29,12 @@ SELECTED_SUITES=""
 # Directory layout (ARTIFACTS_DIR must be defined before AI paths)
 RUN_DIR="${WORK_ROOT}/${RUN_ID}"
 REPO_DIR="${RUN_DIR}/repo"
+# FLUTTER_DIR is the root of the Flutter project (may be a subdirectory in monorepos)
+if [ -n "$PROJECT_SUBDIR" ]; then
+  FLUTTER_DIR="${REPO_DIR}/${PROJECT_SUBDIR}"
+else
+  FLUTTER_DIR="${REPO_DIR}"
+fi
 ARTIFACTS_DIR="${RUN_DIR}/artifacts"
 LOGS_DIR="${ARTIFACTS_DIR}/logs"
 METADATA_FILE="${ARTIFACTS_DIR}/metadata.json"
@@ -71,6 +78,7 @@ trap 's3_upload_log' EXIT
 echo "=== agent-runner-ftl.sh started $(date -u) ==="
 echo "RUN_ID=${RUN_ID} BRANCH=${REPO_BRANCH} SUITE=${TEST_SUITE}"
 echo "WORK_ROOT=${WORK_ROOT} ARTIFACTS_DIR=${ARTIFACTS_DIR}"
+echo "PROJECT_SUBDIR=${PROJECT_SUBDIR:-<root>} FLUTTER_DIR=${FLUTTER_DIR}"
 s3_upload_log
 
 # ---------------------------------------------------------------------------
@@ -234,7 +242,8 @@ SETUP_CMD=""
 TEST_CMD=""
 
 read_config() {
-  CONFIG_FILE="${REPO_DIR}/.cloud-agent.yml"
+  # In monorepos, .cloud-agent.yml lives in the Flutter project subdir
+  CONFIG_FILE="${FLUTTER_DIR}/.cloud-agent.yml"
 
   if [ ! -f "$CONFIG_FILE" ]; then
     echo "ERROR: .cloud-agent.yml not found in repo root"
@@ -242,6 +251,9 @@ read_config() {
   fi
 
   SETUP_CMD=$(yq -r '.setup // ""' "$CONFIG_FILE")
+
+  # Strip legacy "cd <dir> && " prefix — run_setup already runs from $FLUTTER_DIR
+  SETUP_CMD=$(echo "$SETUP_CMD" | sed 's/^cd [^ ]* *&& *//')
 
   # Try suite-specific command first, fall back to generic .test
   TEST_CMD=$(yq -r ".suites.\"${TEST_SUITE}\" // .test // \"\"" "$CONFIG_FILE")
@@ -285,7 +297,7 @@ ai_select_suites() {
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" select-suites \
     --context "$CONTEXT_FILE" \
-    --config "${REPO_DIR}/.cloud-agent.yml" \
+    --config "${FLUTTER_DIR}/.cloud-agent.yml" \
     --output "$SELECTED_SUITES_FILE" 2>&1 | tee -a "$LOG_FILE" || true
 
   if [ -f "$SELECTED_SUITES_FILE" ]; then
@@ -310,7 +322,7 @@ ai_generate_tests() {
     --output "$GENERATED_TEST_FILE" 2>&1 | tee -a "$LOG_FILE" || true
 
   if [ -f "$GENERATED_TEST_FILE" ]; then
-    local dest="${REPO_DIR}/integration_test/ai_generated/"
+    local dest="${FLUTTER_DIR}/integration_test/ai_generated/"
     mkdir -p "$dest"
     cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
     notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
@@ -355,8 +367,8 @@ run_setup() {
   fi
 
   echo "=== Running setup ==="
-  # Run from RUN_DIR so "cd <repo-name>" in config works via symlink
-  (cd "$RUN_DIR" && bash -c "$SETUP_CMD") 2>&1 | tee "${LOGS_DIR}/setup.log"
+  # Run from FLUTTER_DIR — already the Flutter project root
+  (cd "$FLUTTER_DIR" && bash -c "$SETUP_CMD") 2>&1 | tee "${LOGS_DIR}/setup.log"
   local rc=${PIPESTATUS[0]}
   if [ "$rc" -ne 0 ]; then
     echo "Setup failed with exit code $rc"
@@ -373,40 +385,46 @@ build_apks() {
   notify_telegram "🔨 *Building APKs*
 *Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
-  # Resolve integration test target file
+  # FTL always uses the consolidated entry point (app_test.dart) which registers
+  # ALL integration tests. AI suite selection is used for metadata/reporting only,
+  # NOT for changing the --target. Changing --target causes FTL to only embed a
+  # single flow file, and if that flow's tests are all skipped (e.g. missing
+  # credentials), FTL reports 0 test cases and FAILURE.
   local integration_test_file="integration_test/app_test.dart"
-  if [ -n "$SELECTED_SUITES" ]; then
-    # Use the first selected suite's test file as target
-    local suite
-    suite=$(echo "$SELECTED_SUITES" | cut -d, -f1)
-    local suite_cmd
-    suite_cmd=$(yq -r ".suites.\"${suite}\" // \"\"" "$CONFIG_FILE")
-    if [ -n "$suite_cmd" ]; then
-      local test_file
-      test_file=$(echo "$suite_cmd" | grep -oP 'integration_test/\S+\.dart' || echo "")
-      if [ -n "$test_file" ]; then
-        integration_test_file="$test_file"
-      fi
-    fi
-  fi
 
   echo "[BUILD] Target integration test file: ${integration_test_file}"
 
   # pub get first
-  (cd "$REPO_DIR" && fvm flutter pub get) 2>&1 | tee "${LOGS_DIR}/pub-get.log"
+  (cd "$FLUTTER_DIR" && fvm flutter pub get) 2>&1 | tee "${LOGS_DIR}/pub-get.log"
 
   # Build app APK with integration test target embedded via flutter build.
   # This is critical: flutter build apk --target=<test> embeds the Dart test code
   # as the entry point. Using gradlew -Ptarget alone does NOT work reliably.
   echo "[BUILD] Building app APK with integration test target..."
-  (cd "$REPO_DIR" && fvm flutter build apk --debug --flavor dev \
-    --target="${integration_test_file}") \
+
+  # Pass test credentials via --dart-define if available (compile-time constants
+  # for String.fromEnvironment). Without these, testCredentials.isConfigured is
+  # false and most tests are skipped.
+  local dart_defines=""
+  if [ -n "${E2E_TEST_CPF:-}" ]; then
+    dart_defines="--dart-define=E2E_TEST_CPF=${E2E_TEST_CPF}"
+    dart_defines="${dart_defines} --dart-define=E2E_TEST_PASSWORD=${E2E_TEST_PASSWORD:-}"
+    [ -n "${E2E_TEST_DOB:-}" ] && dart_defines="${dart_defines} --dart-define=E2E_TEST_DOB=${E2E_TEST_DOB}"
+    [ -n "${E2E_TEST_PHONE:-}" ] && dart_defines="${dart_defines} --dart-define=E2E_TEST_PHONE=${E2E_TEST_PHONE}"
+    echo "[BUILD] Test credentials configured via --dart-define (CPF=***${E2E_TEST_CPF: -4})"
+  else
+    echo "[BUILD] WARNING: E2E_TEST_CPF not set — most tests will be skipped (only smoke test runs)"
+  fi
+
+  # shellcheck disable=SC2086
+  (cd "$FLUTTER_DIR" && fvm flutter build apk --debug --flavor dev \
+    --target="${integration_test_file}" $dart_defines) \
     2>&1 | tee "${LOGS_DIR}/flutter-build.log"
 
   # Build test APK (thin instrumentation runner with MainActivityTest.java)
-  if [ -f "$REPO_DIR/android/gradlew" ]; then
+  if [ -f "$FLUTTER_DIR/android/gradlew" ]; then
     echo "[BUILD] Building test APK via gradlew..."
-    (cd "$REPO_DIR/android" && ./gradlew app:assembleDevDebugAndroidTest \
+    (cd "$FLUTTER_DIR/android" && ./gradlew app:assembleDevDebugAndroidTest \
       --no-daemon) \
       2>&1 | tee "${LOGS_DIR}/build-test.log"
   else
@@ -415,10 +433,10 @@ build_apks() {
   fi
 
   # Find APKs — prefer dev flavor, fall back to any flavor
-  APP_APK=$(find "$REPO_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
-  [ -z "$APP_APK" ] && APP_APK=$(find "$REPO_DIR/build/app/outputs/apk" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
-  TEST_APK=$(find "$REPO_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*androidTest*.apk" -type f | head -1)
-  [ -z "$TEST_APK" ] && TEST_APK=$(find "$REPO_DIR/build/app/outputs/apk" -name "*androidTest*.apk" -type f | head -1)
+  APP_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
+  [ -z "$APP_APK" ] && APP_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
+  TEST_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*androidTest*.apk" -type f | head -1)
+  [ -z "$TEST_APK" ] && TEST_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -name "*androidTest*.apk" -type f | head -1)
 
   if [ ! -f "$APP_APK" ]; then
     echo "ERROR: App APK not found at ${APP_APK} — build failed"
@@ -704,7 +722,7 @@ s3_upload_log
 # Download env config files (gitignored, needed at build time)
 echo "[STEP] download_env_configs"
 for env_file in .env.dev.json .env.hml.json .env.prod.json; do
-  if aws s3 cp "s3://${S3_BUCKET}/bootstrap/${env_file}" "${REPO_DIR}/${env_file}" --region "$AWS_REGION" 2>/dev/null; then
+  if aws s3 cp "s3://${S3_BUCKET}/bootstrap/${env_file}" "${FLUTTER_DIR}/${env_file}" --region "$AWS_REGION" 2>/dev/null; then
     echo "[ENV] Downloaded ${env_file}"
   else
     echo "[ENV] ${env_file} not found in S3 — skipping"
@@ -712,7 +730,7 @@ for env_file in .env.dev.json .env.hml.json .env.prod.json; do
 done
 # Download google-services.json per flavor (gitignored, needed for Firebase)
 for flavor in dev hml prod; do
-  local_dest="${REPO_DIR}/android/app/src/${flavor}/google-services.json"
+  local_dest="${FLUTTER_DIR}/android/app/src/${flavor}/google-services.json"
   mkdir -p "$(dirname "$local_dest")"
   if aws s3 cp "s3://${S3_BUCKET}/bootstrap/google-services-${flavor}.json" "$local_dest" --region "$AWS_REGION" 2>/dev/null; then
     echo "[ENV] Downloaded google-services.json for ${flavor}"
@@ -728,17 +746,31 @@ s3_upload_log
 # requesting newer versions (e.g. 1.5.2 vs 1.2.0) cause Gradle consistent-resolution
 # failures. Removing them lets integration_test's transitive deps satisfy everything.
 echo "[PATCH] Fixing androidTest dependency conflicts in build.gradle..."
-if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
-  sed -i '/androidTestImplementation.*androidx\.test:runner/d' "$REPO_DIR/android/app/build.gradle"
-  sed -i '/androidTestImplementation.*androidx\.test\.espresso:espresso-core/d' "$REPO_DIR/android/app/build.gradle"
+if [ -f "$FLUTTER_DIR/android/app/build.gradle" ]; then
+  sed -i '/androidTestImplementation.*androidx\.test:runner/d' "$FLUTTER_DIR/android/app/build.gradle"
+  sed -i '/androidTestImplementation.*androidx\.test\.espresso:espresso-core/d' "$FLUTTER_DIR/android/app/build.gradle"
   echo "[PATCH] Removed explicit androidTestImplementation deps (using integration_test transitive deps)"
 
   # Ensure integration_test project dep is present — this bundles FlutterTestRunner
   # into the test APK. Without it, the test APK has MainActivityTest but no runner,
   # so AndroidJUnitRunner finds 0 test classes.
-  if ! grep -q "androidTestImplementation project(':integration_test')" "$REPO_DIR/android/app/build.gradle"; then
-    sed -i '/dependencies\s*{/a\    androidTestImplementation project('"'"':integration_test'"'"')' "$REPO_DIR/android/app/build.gradle"
-    echo "[PATCH] Added androidTestImplementation project(':integration_test')"
+  if ! grep -q "androidTestImplementation project(':integration_test')" "$FLUTTER_DIR/android/app/build.gradle"; then
+    # Use line-number addressing (not pattern matching) for reliable injection.
+    # Find the LAST 'dependencies {' line (the app dependencies block).
+    dep_line_num=$(grep -n 'dependencies[[:space:]]*{' "$FLUTTER_DIR/android/app/build.gradle" | tail -1 | cut -d: -f1)
+    if [ -n "$dep_line_num" ]; then
+      sed -i "${dep_line_num}a\\    androidTestImplementation project(':integration_test')" "$FLUTTER_DIR/android/app/build.gradle"
+      echo "[PATCH] Added androidTestImplementation project(':integration_test') after line ${dep_line_num}"
+    else
+      echo "[PATCH] WARNING: Could not find 'dependencies {' block — adding at end of file"
+      echo "dependencies { androidTestImplementation project(':integration_test') }" >> "$FLUTTER_DIR/android/app/build.gradle"
+    fi
+    # Verify injection
+    if grep -q "androidTestImplementation project(':integration_test')" "$FLUTTER_DIR/android/app/build.gradle"; then
+      echo "[PATCH] Verified: androidTestImplementation project(':integration_test') is present"
+    else
+      echo "[PATCH] ERROR: injection failed — androidTestImplementation not found after patching"
+    fi
   else
     echo "[PATCH] androidTestImplementation project(':integration_test') already present"
   fi
@@ -748,12 +780,12 @@ fi
 # FlutterTestRunner bridges AndroidJUnitRunner → Flutter engine so the embedded Dart
 # integration test code actually executes. Without this class, FTL finds 0 test cases.
 echo "[PATCH] Ensuring MainActivityTest.java exists for FTL..."
-MAIN_ACTIVITY=$(find "$REPO_DIR/android/app/src/main" -name "MainActivity.*" -type f | head -1)
+MAIN_ACTIVITY=$(find "$FLUTTER_DIR/android/app/src/main" -name "MainActivity.*" -type f | head -1)
 if [ -n "$MAIN_ACTIVITY" ]; then
   # Extract Java/Kotlin package from the existing MainActivity source
   APP_PACKAGE=$(grep -oP '^\s*package\s+\K[\w.]+' "$MAIN_ACTIVITY" | head -1)
   echo "[PATCH] Detected app package: ${APP_PACKAGE}"
-  TEST_DIR="$REPO_DIR/android/app/src/androidTest/java/$(echo "$APP_PACKAGE" | tr '.' '/')"
+  TEST_DIR="$FLUTTER_DIR/android/app/src/androidTest/java/$(echo "$APP_PACKAGE" | tr '.' '/')"
   if [ ! -f "$TEST_DIR/MainActivityTest.java" ]; then
     mkdir -p "$TEST_DIR"
     cat > "$TEST_DIR/MainActivityTest.java" <<JAVAEOF
@@ -780,11 +812,11 @@ else
 fi
 
 # Ensure build.gradle has testInstrumentationRunner (needed for FTL)
-if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
-  if ! grep -q 'testInstrumentationRunner' "$REPO_DIR/android/app/build.gradle"; then
+if [ -f "$FLUTTER_DIR/android/app/build.gradle" ]; then
+  if ! grep -q 'testInstrumentationRunner' "$FLUTTER_DIR/android/app/build.gradle"; then
     echo "[PATCH] Adding testInstrumentationRunner to build.gradle..."
     sed -i '/defaultConfig\s*{/a\        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"' \
-      "$REPO_DIR/android/app/build.gradle"
+      "$FLUTTER_DIR/android/app/build.gradle"
     echo "[PATCH] Added testInstrumentationRunner"
   else
     echo "[PATCH] testInstrumentationRunner already configured"

@@ -364,6 +364,61 @@ async function sendTelegramNotification(result) {
   ].join("\n");
   await sendTelegramMessage(text);
 }
+async function sendTelegramVideo(video, caption) {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID)
+    return;
+  const boundary = `----FormBoundary${Date.now().toString(36)}`;
+  const parts = [];
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="chat_id"\r
+\r
+${TELEGRAM_CHAT_ID}\r
+`
+  ));
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="caption"\r
+\r
+${caption}\r
+`
+  ));
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="parse_mode"\r
+\r
+Markdown\r
+`
+  ));
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="video"; filename="test-recording.mp4"\r
+Content-Type: video/mp4\r
+\r
+`
+  ));
+  parts.push(video);
+  parts.push(Buffer.from(`\r
+--${boundary}--\r
+`));
+  const body = Buffer.concat(parts);
+  try {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo`,
+      {
+        method: "POST",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body
+      }
+    );
+    if (!resp.ok) {
+      const text = await resp.text();
+      console.error(`Telegram sendVideo failed: ${resp.status} ${text}`);
+    }
+  } catch (err) {
+    console.error("Telegram sendVideo error:", err);
+  }
+}
 async function sendConcurrencyWarning(params) {
   const text = [
     `\u26A0\uFE0F *Cost Warning \u2014 High Concurrency*`,
@@ -563,6 +618,11 @@ var TELEGRAM_CHAT_ID2 = process.env.TELEGRAM_CHAT_ID ?? "";
 var AI_PROVIDER_ENV = process.env.AI_PROVIDER ?? "claude";
 var AI_MODEL_ENV = process.env.AI_MODEL ?? "claude-sonnet-4-6";
 var AI_API_KEY_ENV = process.env.AI_API_KEY ?? "";
+var E2E_TEST_CPF = process.env.E2E_TEST_CPF ?? "";
+var E2E_TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? "";
+var E2E_TEST_DOB = process.env.E2E_TEST_DOB ?? "";
+var E2E_TEST_PHONE = process.env.E2E_TEST_PHONE ?? "";
+var PROJECT_SUBDIR = process.env.PROJECT_SUBDIR ?? "";
 var GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
 var GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8") : "";
 var GCP_PROJECT_ID = process.env.GCP_PROJECT_ID || "";
@@ -681,7 +741,12 @@ async function dispatchHandler(event) {
     AI_PROVIDER: body.ai_provider ?? AI_PROVIDER_ENV,
     AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
     AI_API_KEY: AI_API_KEY_ENV,
-    MAIN_BRANCH: body.main_branch ?? "main"
+    MAIN_BRANCH: body.main_branch ?? "main",
+    E2E_TEST_CPF,
+    E2E_TEST_PASSWORD,
+    E2E_TEST_DOB,
+    E2E_TEST_PHONE,
+    PROJECT_SUBDIR
   });
   const runParams = {
     LaunchTemplate: { LaunchTemplateId: LAUNCH_TEMPLATE_ID },
@@ -840,9 +905,10 @@ async function resultsHandler(event) {
         try {
           const gcsPrefix = `results/${msg.runId}/`;
           const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
-          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml)$/;
+          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
           const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
           console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
+          let videoBuffer = null;
           for (const objName of artifacts) {
             try {
               const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
@@ -853,9 +919,23 @@ async function resultsHandler(event) {
                 Body: buf
               }));
               console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
+              if (objName.endsWith("video.mp4")) {
+                videoBuffer = buf;
+              }
             } catch (dlErr) {
               console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
             }
+          }
+          if (videoBuffer) {
+            const passed = ftlResult.passed;
+            const emoji = passed ? "\u2705" : "\u274C";
+            const caption = [
+              `${emoji} *FTL Test Recording*`,
+              `*Branch:* ${msg.branch} | *Suite:* ${msg.testSuite}`,
+              `*Run ID:* \`${msg.runId}\``
+            ].join("\n");
+            console.log(`[FTL] Sending video to Telegram (${videoBuffer.length} bytes)`);
+            await sendTelegramVideo(videoBuffer, caption);
           }
         } catch (artifactErr) {
           console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);

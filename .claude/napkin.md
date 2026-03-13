@@ -38,13 +38,25 @@
    Do instead: USE_ORCHESTRATOR enumerates JUnit @Test methods (Flutter has none). Always use DO_NOT_USE_ORCHESTRATOR.
 
 3. **[2026-03-12] App APK must be built with `flutter build apk --target=<integration_test>`, not gradlew -Ptarget**
-   Do instead: Only `flutter build apk --target=...` reliably embeds Dart test code as entry point.
+   Do instead: Only `flutter build apk --target=...` reliably embeds Dart test code as entry point. Always use `app_test.dart` consolidated entry point.
 
 4. **[2026-03-12] GCP service account key is base64-encoded in Lambda env**
    Do instead: Decode with `Buffer.from(raw, "base64").toString("utf-8")` before JSON.parse.
 
 5. **[2026-03-12] Node.js http.request() requires req.end() to send**
    Do instead: Always call `req.end()` after setting up request handlers. Missing it causes socket hang up after timeout.
+
+6. **[2026-03-12] `local` keyword in bash can only be used inside functions, not top-level**
+   Do instead: Use bare variable assignments at top-level script scope. `local foo=bar` outside a function kills the script under `set -e`.
+
+7. **[2026-03-12] Monorepo support: FLUTTER_DIR vs REPO_DIR**
+   Do instead: All Flutter ops (build.gradle patches, flutter build, pub get) use `$FLUTTER_DIR`. Git ops (clone, diff, AI context) use `$REPO_DIR`. `PROJECT_SUBDIR` env var connects them.
+
+8. **[2026-03-12] .cloud-agent.yml setup commands may have stale `cd <repo>` prefix**
+   Do instead: `read_config` strips leading `cd <dir> &&` since `run_setup` already runs from `$FLUTTER_DIR`.
+
+9. **[2026-03-12] Test credentials via --dart-define are compile-time constants**
+   Do instead: Pass E2E_TEST_CPF, E2E_TEST_PASSWORD etc. via Lambda env → EC2 user-data → `--dart-define` during `flutter build apk`. Without them, `testCredentials.isConfigured` is false and tests skip.
 
 ## Infrastructure Gotchas
 1. **[2026-03-12] t3.large CPU throttles on sustained builds (burstable) — 55min build time**
