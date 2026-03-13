@@ -159,9 +159,6 @@ start_emulator() {
 
   source /etc/profile.d/android-flutter.sh 2>/dev/null || true
 
-  notify_telegram "📱 *Starting Android emulator*
-*Run ID:* \`${RUN_ID}\`"
-
   export DISPLAY=:99
 
   "${ANDROID_SDK_ROOT}/emulator/emulator" \
@@ -178,14 +175,10 @@ start_emulator() {
     sleep 5
     elapsed=$((elapsed + 5))
     if [ "$elapsed" -ge "$BOOT_TIMEOUT" ]; then
-      notify_telegram "❌ *Emulator boot timeout after ${BOOT_TIMEOUT}s*
-*Run ID:* \`${RUN_ID}\`"
       return 1
     fi
   done
 
-  notify_telegram "📱 *Emulator ready* (booted in ${elapsed}s)
-*Run ID:* \`${RUN_ID}\`"
 }
 
 stop_emulator() {
@@ -202,26 +195,15 @@ collect_context() {
     echo "[AI] ai-analyzer.js not found at ${AI_ANALYZER} -- skipping AI phases"
     return
   fi
-  notify_telegram "🔍 *Collecting change context*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" \
     node "$AI_ANALYZER" collect-context \
     --repo-dir "$REPO_DIR" \
     --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
-
-  if [ -f "$CONTEXT_FILE" ]; then
-    local n
-    n=$(jq -r '.git.changedFiles | length' "$CONTEXT_FILE" 2>/dev/null || echo "?")
-    notify_telegram "✅ *Context collected* (${n} changed files)
-*Run ID:* \`${RUN_ID}\`"
-  fi
 }
 
 ai_select_suites() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "🧠 *AI selecting test suites*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" select-suites \
@@ -231,18 +213,11 @@ ai_select_suites() {
 
   if [ -f "$SELECTED_SUITES_FILE" ]; then
     SELECTED_SUITES=$(jq -r '.selectedSuites | join(",")' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    local reason
-    reason=$(jq -r '.reasoning' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    notify_telegram "✅ *Suites selected:* \`${SELECTED_SUITES:-all}\`
-_${reason}_
-*Run ID:* \`${RUN_ID}\`"
   fi
 }
 
 ai_generate_tests() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "✍️ *AI generating Dart integration test*
-*Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" generate-tests \
@@ -254,8 +229,6 @@ ai_generate_tests() {
     local dest="${REPO_DIR}/integration_test/ai_generated/"
     mkdir -p "$dest"
     cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
-    notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
-*Run ID:* \`${RUN_ID}\`"
   fi
 }
 
@@ -266,8 +239,6 @@ run_selected_suites() {
       local suite_cmd
       suite_cmd=$(yq -r ".suites.\"${suite}\" // \"\"" "$CONFIG_FILE")
       if [ -n "$suite_cmd" ]; then
-        notify_telegram "🧪 *Running suite:* \`${suite}\`
-*Run ID:* \`${RUN_ID}\`"
         (cd "$REPO_DIR" && bash -c "$suite_cmd") 2>&1 | tee -a "${LOGS_DIR}/test.log"
       fi
     done
@@ -282,8 +253,6 @@ run_generated_tests() {
     echo "[AI] No generated test found -- skipping"
     return
   fi
-  notify_telegram "🤖 *Running AI-generated tests*
-*Run ID:* \`${RUN_ID}\`"
 
   local flavor
   flavor=$(yq -r '.ai.generate_tests.flavor // "dev"' "${REPO_DIR}/.cloud-agent.yml" 2>/dev/null || echo "dev")
@@ -297,8 +266,6 @@ run_generated_tests() {
 
 ai_generate_report() {
   if [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "📊 *AI analyzing test results*
-*Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" analyze-report \
@@ -458,19 +425,6 @@ finalize() {
     status_emoji="❌ failed (exit code: ${exit_code})"
   fi
 
-  # c5.xlarge = $0.17/hr
-  local cost
-  cost=$(echo "scale=4; ${duration} * 0.17 / 3600" | bc)
-
-  notify_telegram "🏁 *Tests finished*
-*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
-*Status:* ${status_emoji}
-*Duration:* $((duration / 60))m $((duration % 60))s
-*Estimated cost:* \$${cost}
-*Run ID:* \`${RUN_ID}\`
-
-⬆️ Uploading artifacts..."
-
   stop_recording
   write_results "$exit_code"
   upload_artifacts
@@ -484,11 +438,6 @@ trap 'finalize "$?"' EXIT
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-
-notify_telegram "📦 *Cloning repo*
-*Branch:* ${REPO_BRANCH}
-*Suite:* ${TEST_SUITE}
-*Run ID:* \`${RUN_ID}\`"
 
 clone_repo
 read_config
@@ -504,17 +453,7 @@ start_emulator
 # Start screen recording (mirrors emulator display)
 start_recording
 
-notify_telegram "⚙️ *Running setup*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`
-\`\`\`
-${SETUP_CMD:-no setup configured}
-\`\`\`"
-
 run_setup
-
-notify_telegram "🧪 *Running tests*
-*Branch:* ${REPO_BRANCH} | *Suites:* ${SELECTED_SUITES:-all}
-*Run ID:* \`${RUN_ID}\`"
 
 run_selected_suites
 run_generated_tests
