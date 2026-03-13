@@ -274,26 +274,14 @@ collect_context() {
     echo "[AI] ai-analyzer.js not found at ${AI_ANALYZER} -- skipping AI phases"
     return
   fi
-  notify_telegram "🔍 *Collecting change context*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
-
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" LAST_AI_COMMIT="$LAST_AI_COMMIT" \
     node "$AI_ANALYZER" collect-context \
     --repo-dir "$REPO_DIR" \
     --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
-
-  if [ -f "$CONTEXT_FILE" ]; then
-    local n
-    n=$(jq -r '.git.changedFiles | length' "$CONTEXT_FILE" 2>/dev/null || echo "?")
-    notify_telegram "✅ *Context collected* (${n} changed files)
-*Run ID:* \`${RUN_ID}\`"
-  fi
 }
 
 ai_select_suites() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "🧠 *AI selecting test suites*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" select-suites \
@@ -303,18 +291,11 @@ ai_select_suites() {
 
   if [ -f "$SELECTED_SUITES_FILE" ]; then
     SELECTED_SUITES=$(jq -r '.selectedSuites | join(",")' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    local reason
-    reason=$(jq -r '.reasoning' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    notify_telegram "✅ *Suites selected:* \`${SELECTED_SUITES:-all}\`
-_${reason}_
-*Run ID:* \`${RUN_ID}\`"
   fi
 }
 
 ai_generate_tests() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "✍️ *AI generating Dart integration test*
-*Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" generate-tests \
@@ -326,15 +307,11 @@ ai_generate_tests() {
     local dest="${FLUTTER_DIR}/integration_test/ai_generated/"
     mkdir -p "$dest"
     cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
-    notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
-*Run ID:* \`${RUN_ID}\`"
   fi
 }
 
 ai_generate_report() {
   if [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "📊 *AI analyzing test results*
-*Run ID:* \`${RUN_ID}\`"
 
   # Use ftl-results.json as the results source instead of test.log
   local results_source="${FTL_RESULTS_FILE}"
@@ -383,8 +360,6 @@ run_setup() {
 
 build_apks() {
   echo "[STEP] Building APKs for Firebase Test Lab..."
-  notify_telegram "🔨 *Building APKs*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   # FTL always uses the consolidated entry point (app_test.dart) which registers
   # ALL integration tests. AI suite selection is used for metadata/reporting only,
@@ -450,8 +425,6 @@ build_apks() {
 
   echo "[BUILD] App APK: $(du -sh "$APP_APK" | cut -f1)"
   echo "[BUILD] Test APK: $(du -sh "$TEST_APK" | cut -f1)"
-  notify_telegram "✅ *APKs built successfully*
-*Run ID:* \`${RUN_ID}\`"
 }
 
 # These variables are populated by build_apks() and used by upload_apks() and send_ftl_trigger()
@@ -497,10 +470,6 @@ send_ftl_trigger() {
     --queue-url "$RESULT_QUEUE_URL" \
     --message-body "$ftl_request" \
     --region "$AWS_REGION" >/dev/null
-
-  notify_telegram "🚀 *Firebase Test Lab triggered*
-*Suites:* \`${SELECTED_SUITES:-all}\`
-*Run ID:* \`${RUN_ID}\`"
 }
 
 poll_ftl_results() {
@@ -525,9 +494,6 @@ poll_ftl_results() {
 
   if [ ! -f "$FTL_RESULTS_FILE" ]; then
     echo "ERROR: FTL results not received after ${ftl_timeout}s — timeout"
-    notify_telegram "❌ *Firebase Test Lab timeout*
-*Run ID:* \`${RUN_ID}\`
-Results not received after 30 minutes."
     exit 1
   fi
 
@@ -540,10 +506,6 @@ Results not received after 30 minutes."
 
   echo "[FTL] State: ${ftl_state} | Passed: ${ftl_passed}"
   echo "[FTL] Details: ${ftl_details}"
-  notify_telegram "$([ "$ftl_passed" = "true" ] && echo "✅" || echo "❌") *FTL tests ${ftl_passed:+passed}$([ "$ftl_passed" != "true" ] && echo "failed")*
-*State:* \`${ftl_state}\`
-*Details:* ${ftl_details}
-*Run ID:* \`${RUN_ID}\`"
 }
 
 download_ftl_artifacts() {
@@ -684,19 +646,6 @@ finalize() {
     status_emoji="❌ failed (exit code: ${exit_code})"
   fi
 
-  # c5.2xlarge = $0.34/hr (build-only, much cheaper than c5.metal)
-  local cost
-  cost=$(echo "scale=4; ${duration} * 0.34 / 3600" | bc)
-
-  notify_telegram "🏁 *Build + FTL run finished*
-*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
-*Status:* ${status_emoji}
-*Duration:* $((duration / 60))m $((duration % 60))s
-*Estimated build cost:* \$${cost}
-*Run ID:* \`${RUN_ID}\`
-
-⬆️ Uploading artifacts..."
-
   write_results "$exit_code"
   upload_artifacts
   send_result "$exit_code"
@@ -710,11 +659,6 @@ trap 'finalize "$?"' EXIT
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-
-notify_telegram "📦 *Cloning repo (FTL build mode)*
-*Branch:* ${REPO_BRANCH}
-*Suite:* ${TEST_SUITE}
-*Run ID:* \`${RUN_ID}\`"
 
 echo "[STEP] clone_repo"
 clone_repo
@@ -842,12 +786,6 @@ ai_generate_tests
 s3_upload_log
 
 # Run any pre-build setup (e.g. flutter pub get, code generation)
-notify_telegram "⚙️ *Running setup*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`
-\`\`\`
-${SETUP_CMD:-no setup configured}
-\`\`\`"
-
 echo "[STEP] run_setup"
 run_setup
 echo "[STEP] run_setup done"
