@@ -505,16 +505,6 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
           resultsDir: `results/${msg.runId}`,
         });
 
-        // Notify Telegram that FTL has started
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab started (matrix: ${testMatrixId})`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? "",
-        });
-
         // Poll until complete (up to 30 min — Lambda timeout must be set accordingly)
         const ftlResult = await waitForTestMatrix(
           GCP_SA_KEY_JSON,
