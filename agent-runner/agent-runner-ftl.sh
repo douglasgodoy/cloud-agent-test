@@ -22,6 +22,7 @@ AI_MODEL=${AI_MODEL:-claude-sonnet-4-6}
 AI_API_KEY=${AI_API_KEY:-}
 MAIN_BRANCH=${MAIN_BRANCH:-main}
 PROJECT_SUBDIR=${PROJECT_SUBDIR:-}
+LAST_AI_COMMIT=${LAST_AI_COMMIT:-}
 
 AI_ANALYZER=${AI_ANALYZER:-/usr/local/bin/ai-analyzer.js}
 SELECTED_SUITES=""
@@ -276,7 +277,7 @@ collect_context() {
   notify_telegram "🔍 *Collecting change context*
 *Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
-  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" \
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" LAST_AI_COMMIT="$LAST_AI_COMMIT" \
     node "$AI_ANALYZER" collect-context \
     --repo-dir "$REPO_DIR" \
     --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
@@ -489,7 +490,8 @@ send_ftl_trigger() {
     --arg branch "$REPO_BRANCH" \
     --arg testSuite "$TEST_SUITE" \
     --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
-    '{type: $type, runId: $runId, appApkKey: $appApkKey, testApkKey: $testApkKey, selectedSuites: $selectedSuites, branch: $branch, testSuite: $testSuite, s3Prefix: $s3Prefix}')
+    --arg headCommit "${HEAD_COMMIT:-}" \
+    '{type: $type, runId: $runId, appApkKey: $appApkKey, testApkKey: $testApkKey, selectedSuites: $selectedSuites, branch: $branch, testSuite: $testSuite, s3Prefix: $s3Prefix, headCommit: $headCommit}')
 
   aws sqs send-message \
     --queue-url "$RESULT_QUEUE_URL" \
@@ -716,7 +718,8 @@ notify_telegram "📦 *Cloning repo (FTL build mode)*
 
 echo "[STEP] clone_repo"
 clone_repo
-echo "[STEP] clone_repo done"
+HEAD_COMMIT=$(cd "$REPO_DIR" && git rev-parse HEAD)
+echo "[STEP] clone_repo done — HEAD=$HEAD_COMMIT"
 s3_upload_log
 
 # Download env config files (gitignored, needed at build time)

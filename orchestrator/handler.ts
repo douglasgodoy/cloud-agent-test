@@ -216,6 +216,24 @@ async function dispatchHandler(
     }),
   );
 
+  // Look up last analyzed commit for this branch ---------------------------
+
+  let lastAiCommit = "";
+  try {
+    const sentinel = await dynamo.send(
+      new GetItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: `lastCommit#${body.branch}` } },
+      }),
+    );
+    lastAiCommit = sentinel.Item?.headCommit?.S ?? "";
+    if (lastAiCommit) {
+      console.log(`[AI] Last analyzed commit for ${body.branch}: ${lastAiCommit}`);
+    }
+  } catch (err) {
+    console.warn("[AI] Failed to look up last analyzed commit:", err);
+  }
+
   // Launch EC2 instance ----------------------------------------------------
 
   const repoUrl = body.repo_url || DEFAULT_REPO_URL;
@@ -233,6 +251,7 @@ async function dispatchHandler(
     AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
     AI_API_KEY: AI_API_KEY_ENV,
     MAIN_BRANCH: body.main_branch ?? "main",
+    LAST_AI_COMMIT: lastAiCommit,
     E2E_TEST_CPF,
     E2E_TEST_PASSWORD,
     E2E_TEST_DOB,
@@ -372,6 +391,7 @@ interface ResultMessage {
   type?: string;            // "ftl-trigger" for Firebase Test Lab messages
   appApkKey?: string;       // S3 key for app APK (ftl-trigger)
   testApkKey?: string;      // S3 key for test APK (ftl-trigger)
+  headCommit?: string;      // Git HEAD SHA at build time — stored per branch for incremental AI diffs
 }
 
 export async function resultsHandler(event: SQSEvent): Promise<void> {
@@ -537,6 +557,22 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
             },
           }),
         );
+
+        // Store HEAD commit per branch for incremental AI diffs on next run
+        if (msg.headCommit) {
+          await dynamo.send(
+            new PutItemCommand({
+              TableName: TABLE_NAME,
+              Item: {
+                runId: { S: `lastCommit#${msg.branch}` },
+                headCommit: { S: msg.headCommit },
+                updatedAt: { S: new Date().toISOString() },
+                lastRunId: { S: msg.runId },
+              },
+            }),
+          );
+          console.log(`[AI] Stored last analyzed commit for ${msg.branch}: ${msg.headCommit}`);
+        }
       } catch (err) {
         console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
         await dynamo.send(
@@ -567,6 +603,21 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
         },
       }),
     );
+
+    // Store HEAD commit per branch for incremental AI diffs on next run
+    if (msg.headCommit) {
+      await dynamo.send(
+        new PutItemCommand({
+          TableName: TABLE_NAME,
+          Item: {
+            runId: { S: `lastCommit#${msg.branch}` },
+            headCommit: { S: msg.headCommit },
+            updatedAt: { S: new Date().toISOString() },
+            lastRunId: { S: msg.runId },
+          },
+        }),
+      );
+    }
 
     await Promise.allSettled([
       sendTelegramNotification({

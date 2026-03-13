@@ -727,6 +727,21 @@ async function dispatchHandler(event) {
       }
     })
   );
+  let lastAiCommit = "";
+  try {
+    const sentinel = await dynamo.send(
+      new import_client_dynamodb.GetItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: `lastCommit#${body.branch}` } }
+      })
+    );
+    lastAiCommit = sentinel.Item?.headCommit?.S ?? "";
+    if (lastAiCommit) {
+      console.log(`[AI] Last analyzed commit for ${body.branch}: ${lastAiCommit}`);
+    }
+  } catch (err) {
+    console.warn("[AI] Failed to look up last analyzed commit:", err);
+  }
   const repoUrl = body.repo_url || DEFAULT_REPO_URL;
   const userData = buildUserData({
     REPO_URL: repoUrl,
@@ -742,6 +757,7 @@ async function dispatchHandler(event) {
     AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
     AI_API_KEY: AI_API_KEY_ENV,
     MAIN_BRANCH: body.main_branch ?? "main",
+    LAST_AI_COMMIT: lastAiCommit,
     E2E_TEST_CPF,
     E2E_TEST_PASSWORD,
     E2E_TEST_DOB,
@@ -961,6 +977,20 @@ async function resultsHandler(event) {
             }
           })
         );
+        if (msg.headCommit) {
+          await dynamo.send(
+            new import_client_dynamodb.PutItemCommand({
+              TableName: TABLE_NAME,
+              Item: {
+                runId: { S: `lastCommit#${msg.branch}` },
+                headCommit: { S: msg.headCommit },
+                updatedAt: { S: (/* @__PURE__ */ new Date()).toISOString() },
+                lastRunId: { S: msg.runId }
+              }
+            })
+          );
+          console.log(`[AI] Stored last analyzed commit for ${msg.branch}: ${msg.headCommit}`);
+        }
       } catch (err) {
         console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
         await dynamo.send(
@@ -990,6 +1020,19 @@ async function resultsHandler(event) {
         }
       })
     );
+    if (msg.headCommit) {
+      await dynamo.send(
+        new import_client_dynamodb.PutItemCommand({
+          TableName: TABLE_NAME,
+          Item: {
+            runId: { S: `lastCommit#${msg.branch}` },
+            headCommit: { S: msg.headCommit },
+            updatedAt: { S: (/* @__PURE__ */ new Date()).toISOString() },
+            lastRunId: { S: msg.runId }
+          }
+        })
+      );
+    }
     await Promise.allSettled([
       sendTelegramNotification({
         runId: msg.runId,
