@@ -440,6 +440,8 @@ interface ResultMessage {
   appApkKey?: string;       // S3 key for app APK (ftl-trigger)
   testApkKey?: string;      // S3 key for test APK (ftl-trigger)
   headCommit?: string;      // Git HEAD SHA at build time — stored per branch for incremental AI diffs
+  aiTestsBranch?: string;   // Branch where AI-generated tests were pushed
+  aiTestsMrUrl?: string;    // URL of the MR/PR opened for AI-generated tests
 }
 
 export async function resultsHandler(event: SQSEvent): Promise<void> {
@@ -643,19 +645,34 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
       continue; // Do not fall through to normal result processing
     }
 
+    const updateExprParts = [
+      "#st = :st",
+      "finishedAt = :fa",
+      "durationSeconds = :ds",
+      "s3Prefix = :sp",
+    ];
+    const updateExprValues: Record<string, { S: string }> = {
+      ":st": { S: msg.status },
+      ":fa": { S: msg.finishedAt },
+      ":ds": { S: String(msg.durationSeconds) },
+      ":sp": { S: msg.s3Prefix },
+    };
+    if (msg.aiTestsBranch) {
+      updateExprParts.push("aiTestsBranch = :atb");
+      updateExprValues[":atb"] = { S: msg.aiTestsBranch };
+    }
+    if (msg.aiTestsMrUrl) {
+      updateExprParts.push("aiTestsMrUrl = :atm");
+      updateExprValues[":atm"] = { S: msg.aiTestsMrUrl };
+    }
+
     await dynamo.send(
       new UpdateItemCommand({
         TableName: TABLE_NAME,
         Key: { runId: { S: msg.runId } },
-        UpdateExpression:
-          "SET #st = :st, finishedAt = :fa, durationSeconds = :ds, s3Prefix = :sp",
+        UpdateExpression: "SET " + updateExprParts.join(", "),
         ExpressionAttributeNames: { "#st": "status" },
-        ExpressionAttributeValues: {
-          ":st": { S: msg.status },
-          ":fa": { S: msg.finishedAt },
-          ":ds": { S: String(msg.durationSeconds) },
-          ":sp": { S: msg.s3Prefix },
-        },
+        ExpressionAttributeValues: updateExprValues,
       }),
     );
 
@@ -682,6 +699,8 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
         status: msg.status,
         durationSeconds: msg.durationSeconds,
         s3Prefix: msg.s3Prefix,
+        aiTestsBranch: msg.aiTestsBranch,
+        aiTestsMrUrl: msg.aiTestsMrUrl,
       }),
       sendGitLabComment({
         runId: msg.runId,

@@ -355,7 +355,7 @@ async function sendTelegramNotification(result) {
   const duration = formatDuration(result.durationSeconds);
   const cost = estimateCost(result.durationSeconds);
   const url = artifactConsoleUrl(result.runId);
-  const text = [
+  let text = [
     `*Cloud Agent Report \u2014 ${result.testSuite} E2E*`,
     `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
     `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
@@ -363,6 +363,13 @@ async function sendTelegramNotification(result) {
     "",
     `[View Artifacts](${url})`
   ].join("\n");
+  if (result.aiTestsMrUrl) {
+    text += `
+\u{1F9EA} AI Tests MR: ${result.aiTestsMrUrl}`;
+  } else if (result.aiTestsBranch) {
+    text += `
+\u{1F9EA} AI Tests: https://git.cubos.io/confianca/confianca/-/tree/${result.aiTestsBranch}`;
+  }
   await sendTelegramMessage(text);
 }
 async function sendTelegramVideo(video, caption) {
@@ -1054,18 +1061,33 @@ async function resultsHandler(event) {
       }
       continue;
     }
+    const updateExprParts = [
+      "#st = :st",
+      "finishedAt = :fa",
+      "durationSeconds = :ds",
+      "s3Prefix = :sp"
+    ];
+    const updateExprValues = {
+      ":st": { S: msg.status },
+      ":fa": { S: msg.finishedAt },
+      ":ds": { S: String(msg.durationSeconds) },
+      ":sp": { S: msg.s3Prefix }
+    };
+    if (msg.aiTestsBranch) {
+      updateExprParts.push("aiTestsBranch = :atb");
+      updateExprValues[":atb"] = { S: msg.aiTestsBranch };
+    }
+    if (msg.aiTestsMrUrl) {
+      updateExprParts.push("aiTestsMrUrl = :atm");
+      updateExprValues[":atm"] = { S: msg.aiTestsMrUrl };
+    }
     await dynamo.send(
       new import_client_dynamodb.UpdateItemCommand({
         TableName: TABLE_NAME,
         Key: { runId: { S: msg.runId } },
-        UpdateExpression: "SET #st = :st, finishedAt = :fa, durationSeconds = :ds, s3Prefix = :sp",
+        UpdateExpression: "SET " + updateExprParts.join(", "),
         ExpressionAttributeNames: { "#st": "status" },
-        ExpressionAttributeValues: {
-          ":st": { S: msg.status },
-          ":fa": { S: msg.finishedAt },
-          ":ds": { S: String(msg.durationSeconds) },
-          ":sp": { S: msg.s3Prefix }
-        }
+        ExpressionAttributeValues: updateExprValues
       })
     );
     if (msg.headCommit) {
@@ -1088,7 +1110,9 @@ async function resultsHandler(event) {
         testSuite: msg.testSuite,
         status: msg.status,
         durationSeconds: msg.durationSeconds,
-        s3Prefix: msg.s3Prefix
+        s3Prefix: msg.s3Prefix,
+        aiTestsBranch: msg.aiTestsBranch,
+        aiTestsMrUrl: msg.aiTestsMrUrl
       }),
       sendGitLabComment({
         runId: msg.runId,

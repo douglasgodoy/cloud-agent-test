@@ -20,6 +20,8 @@ export interface RunResult {
   status: string; // "completed" | "failed" | "timeout"
   durationSeconds: number;
   s3Prefix: string;
+  aiTestsBranch?: string;   // Branch where AI-generated tests were pushed
+  aiTestsMrUrl?: string;    // URL of the MR/PR opened for AI-generated tests
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +132,7 @@ export async function sendTelegramNotification(
   const cost = estimateCost(result.durationSeconds);
   const url = artifactConsoleUrl(result.runId);
 
-  const text = [
+  let text = [
     `*Cloud Agent Report — ${result.testSuite} E2E*`,
     `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
     `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
@@ -138,6 +140,12 @@ export async function sendTelegramNotification(
     "",
     `[View Artifacts](${url})`,
   ].join("\n");
+
+  if (result.aiTestsMrUrl) {
+    text += `\n🧪 AI Tests MR: ${result.aiTestsMrUrl}`;
+  } else if (result.aiTestsBranch) {
+    text += `\n🧪 AI Tests: https://git.cubos.io/confianca/confianca/-/tree/${result.aiTestsBranch}`;
+  }
 
   await sendTelegramMessage(text);
 }
