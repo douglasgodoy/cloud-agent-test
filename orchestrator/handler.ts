@@ -59,6 +59,7 @@ const E2E_TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? "";
 const E2E_TEST_DOB = process.env.E2E_TEST_DOB ?? "";
 const E2E_TEST_PHONE = process.env.E2E_TEST_PHONE ?? "";
 const PROJECT_SUBDIR = process.env.PROJECT_SUBDIR ?? "";
+const GIT_PUSH_TOKEN = process.env.GIT_PUSH_TOKEN ?? "";
 const GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
 const GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW
   ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8")
@@ -303,6 +304,7 @@ async function dispatchHandler(
     E2E_TEST_DOB,
     E2E_TEST_PHONE,
     PROJECT_SUBDIR,
+    GIT_PUSH_TOKEN,
   });
 
   const runParams: RunInstancesCommandInput = {
@@ -451,8 +453,8 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
     }
 
     // -----------------------------------------------------------------------
-    // Firebase Test Lab trigger — NOTE: waitForTestMatrix polls up to 30 min.
-    // The confianca-orchestrator-results Lambda must have a timeout >= 31 min.
+    // Firebase Test Lab trigger — waitForTestMatrix polls up to ~10 min.
+    // Lambda timeout must be 900s (max) to fit APK transfer + polling + artifacts.
     // -----------------------------------------------------------------------
     if (msg.type === "ftl-trigger") {
       try {
@@ -500,7 +502,7 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
           testApkGcs,
           deviceModel: "Pixel2.arm",
           apiLevel: "30",
-          timeout: "1800s",
+          timeout: "600s",
           resultsBucket: GCS_BUCKET,
           resultsDir: `results/${msg.runId}`,
         });
@@ -611,13 +613,30 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
         }
       } catch (err) {
         console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
+        // Write error result to S3 so EC2 poll loop can exit instead of hanging
+        const errorResult = JSON.stringify({
+          state: "ERROR",
+          passed: false,
+          details: `Lambda FTL processing error: ${err instanceof Error ? err.message : String(err)}`,
+        }, null, 2);
+        await s3.send(
+          new PutObjectCommand({
+            Bucket: S3_BUCKET,
+            Key: `runs/${msg.runId}/ftl-results.json`,
+            Body: errorResult,
+            ContentType: "application/json",
+          }),
+        ).catch(() => {});
         await dynamo.send(
           new UpdateItemCommand({
             TableName: TABLE_NAME,
             Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
+            UpdateExpression: "SET #st = :st, finishedAt = :fa",
             ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "ftl-error" } },
+            ExpressionAttributeValues: {
+              ":st": { S: "ftl-error" },
+              ":fa": { S: new Date().toISOString() },
+            },
           }),
         ).catch(() => {});
       }
@@ -690,10 +709,12 @@ export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
   const scan = await dynamo.send(
     new ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching AND startedAt < :cutoff",
+      FilterExpression: "#st IN (:launching, :running, :testing) AND startedAt < :cutoff",
       ExpressionAttributeNames: { "#st": "status" },
       ExpressionAttributeValues: {
         ":launching": { S: "launching" },
+        ":running": { S: "running" },
+        ":testing": { S: "testing" },
         ":cutoff": { S: cutoff },
       },
     }),

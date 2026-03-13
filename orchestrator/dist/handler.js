@@ -199,12 +199,13 @@ async function getTestMatrix(saKeyJson, projectId, testMatrixId) {
   return JSON.parse(resp);
 }
 async function waitForTestMatrix(saKeyJson, projectId, testMatrixId, onProgress) {
-  const MAX_POLLS = 60;
+  const POLL_INTERVAL_MS = 2e4;
+  const MAX_POLLS = 30;
   for (let i = 0; i < MAX_POLLS; i++) {
     const matrix = await getTestMatrix(saKeyJson, projectId, testMatrixId);
     const state = matrix.state;
     if (onProgress)
-      onProgress(state);
+      onProgress(`${state} (poll ${i + 1}/${MAX_POLLS})`);
     if (state === "FINISHED" || state === "ERROR" || state === "INVALID" || state === "UNSUPPORTED_ENVIRONMENT") {
       console.log(`[FTL] outcomeSummary: ${matrix.outcomeSummary}`);
       console.log(`[FTL] testExecutions: ${JSON.stringify(matrix.testExecutions, null, 2)}`);
@@ -216,9 +217,9 @@ async function waitForTestMatrix(saKeyJson, projectId, testMatrixId, onProgress)
       }).join("; ");
       return { state, passed, details };
     }
-    await new Promise((r) => setTimeout(r, 3e4));
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
-  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 30 min" };
+  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 10 min (Lambda limit)" };
 }
 
 // handler.ts
@@ -623,6 +624,7 @@ var E2E_TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? "";
 var E2E_TEST_DOB = process.env.E2E_TEST_DOB ?? "";
 var E2E_TEST_PHONE = process.env.E2E_TEST_PHONE ?? "";
 var PROJECT_SUBDIR = process.env.PROJECT_SUBDIR ?? "";
+var GIT_PUSH_TOKEN = process.env.GIT_PUSH_TOKEN ?? "";
 var GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
 var GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8") : "";
 var GCP_PROJECT_ID = process.env.GCP_PROJECT_ID || "";
@@ -798,7 +800,8 @@ async function dispatchHandler(event) {
     E2E_TEST_PASSWORD,
     E2E_TEST_DOB,
     E2E_TEST_PHONE,
-    PROJECT_SUBDIR
+    PROJECT_SUBDIR,
+    GIT_PUSH_TOKEN
   });
   const runParams = {
     LaunchTemplate: { LaunchTemplateId: LAUNCH_TEMPLATE_ID },
@@ -927,17 +930,9 @@ async function resultsHandler(event) {
           testApkGcs,
           deviceModel: "Pixel2.arm",
           apiLevel: "30",
-          timeout: "1800s",
+          timeout: "600s",
           resultsBucket: GCS_BUCKET,
           resultsDir: `results/${msg.runId}`
-        });
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab started (matrix: ${testMatrixId})`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? ""
         });
         const ftlResult = await waitForTestMatrix(
           GCP_SA_KEY_JSON,
@@ -1029,13 +1024,30 @@ async function resultsHandler(event) {
         }
       } catch (err) {
         console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
+        const errorResult = JSON.stringify({
+          state: "ERROR",
+          passed: false,
+          details: `Lambda FTL processing error: ${err instanceof Error ? err.message : String(err)}`
+        }, null, 2);
+        await s3.send(
+          new import_client_s3.PutObjectCommand({
+            Bucket: S3_BUCKET2,
+            Key: `runs/${msg.runId}/ftl-results.json`,
+            Body: errorResult,
+            ContentType: "application/json"
+          })
+        ).catch(() => {
+        });
         await dynamo.send(
           new import_client_dynamodb.UpdateItemCommand({
             TableName: TABLE_NAME,
             Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
+            UpdateExpression: "SET #st = :st, finishedAt = :fa",
             ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "ftl-error" } }
+            ExpressionAttributeValues: {
+              ":st": { S: "ftl-error" },
+              ":fa": { S: (/* @__PURE__ */ new Date()).toISOString() }
+            }
           })
         ).catch(() => {
         });
@@ -1097,10 +1109,12 @@ async function timeoutHandler(_event) {
   const scan = await dynamo.send(
     new import_client_dynamodb.ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching AND startedAt < :cutoff",
+      FilterExpression: "#st IN (:launching, :running, :testing) AND startedAt < :cutoff",
       ExpressionAttributeNames: { "#st": "status" },
       ExpressionAttributeValues: {
         ":launching": { S: "launching" },
+        ":running": { S: "running" },
+        ":testing": { S: "testing" },
         ":cutoff": { S: cutoff }
       }
     })

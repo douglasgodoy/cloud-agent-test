@@ -214,19 +214,21 @@ export async function getTestMatrix(
   return JSON.parse(resp);
 }
 
-// Wait for test matrix to complete (poll every 30s, max 30 min)
+// Wait for test matrix to complete (poll every 20s, max ~10 min)
+// Lambda max timeout is 900s — APK transfer ~2min + polling ~10min + artifacts ~2min = ~14min
 export async function waitForTestMatrix(
   saKeyJson: string,
   projectId: string,
   testMatrixId: string,
   onProgress?: (state: string) => void,
 ): Promise<{ state: string; passed: boolean; details: string }> {
-  const MAX_POLLS = 60; // 30s * 60 = 30 min
+  const POLL_INTERVAL_MS = 20_000; // 20s between polls
+  const MAX_POLLS = 30;            // 20s * 30 = 600s = 10 min
   for (let i = 0; i < MAX_POLLS; i++) {
     const matrix = await getTestMatrix(saKeyJson, projectId, testMatrixId);
     const state = matrix.state;
 
-    if (onProgress) onProgress(state);
+    if (onProgress) onProgress(`${state} (poll ${i + 1}/${MAX_POLLS})`);
 
     if (state === "FINISHED" || state === "ERROR" || state === "INVALID" || state === "UNSUPPORTED_ENVIRONMENT") {
       // Log full response for debugging
@@ -244,8 +246,8 @@ export async function waitForTestMatrix(
       return { state, passed, details };
     }
 
-    await new Promise((r) => setTimeout(r, 30_000));
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
 
-  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 30 min" };
+  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 10 min (Lambda limit)" };
 }
