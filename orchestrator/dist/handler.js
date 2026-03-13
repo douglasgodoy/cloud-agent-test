@@ -689,16 +689,51 @@ async function dispatchHandler(event) {
     return jsonResponse2(400, { message: "branch is required" });
   }
   const MAX_CONCURRENT = 1;
+  const STALE_LAUNCHING_MINUTES = 15;
   const activeScan = await dynamo.send(
     new import_client_dynamodb.ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching",
+      FilterExpression: "#st IN (:launching, :running)",
       ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: { ":launching": { S: "launching" } },
-      Select: "COUNT"
+      ExpressionAttributeValues: {
+        ":launching": { S: "launching" },
+        ":running": { S: "running" }
+      }
     })
   );
-  const activeCount = activeScan.Count ?? 0;
+  const activeItems = activeScan.Items ?? [];
+  const staleCutoff = new Date(
+    Date.now() - STALE_LAUNCHING_MINUTES * 60 * 1e3
+  ).toISOString();
+  const staleRuns = activeItems.filter(
+    (item) => item.status?.S === "launching" && item.startedAt?.S && item.startedAt.S < staleCutoff
+  );
+  for (const item of staleRuns) {
+    const staleRunId = item.runId?.S;
+    const staleInstanceId = item.instanceId?.S;
+    if (!staleRunId)
+      continue;
+    if (staleInstanceId) {
+      try {
+        await ec2.send(
+          new import_client_ec2.TerminateInstancesCommand({ InstanceIds: [staleInstanceId] })
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate stale instance ${staleInstanceId}:`, e);
+      }
+    }
+    await dynamo.send(
+      new import_client_dynamodb.UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: staleRunId } },
+        UpdateExpression: "SET #st = :timeout",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":timeout": { S: "timeout" } }
+      })
+    );
+    console.log(`Auto-terminated stale launching run ${staleRunId} (>${STALE_LAUNCHING_MINUTES}min)`);
+  }
+  const activeCount = activeItems.length - staleRuns.length;
   if (activeCount >= MAX_CONCURRENT) {
     return jsonResponse2(429, {
       message: `Too many active runs (${activeCount}/${MAX_CONCURRENT}). Wait for current runs to finish.`
@@ -723,7 +758,8 @@ async function dispatchHandler(event) {
         branch: { S: body.branch },
         testSuite: { S: testSuite },
         startedAt: { S: startedAt },
-        instanceId: { S: "" }
+        instanceId: { S: "" },
+        ttl: { N: String(Math.floor(Date.now() / 1e3) + 7 * 24 * 60 * 60) }
       }
     })
   );
