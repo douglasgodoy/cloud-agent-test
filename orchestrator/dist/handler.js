@@ -688,7 +688,7 @@ async function dispatchHandler(event) {
   if (!body.branch) {
     return jsonResponse2(400, { message: "branch is required" });
   }
-  const MAX_CONCURRENT = 3;
+  const MAX_CONCURRENT = 1;
   const activeScan = await dynamo.send(
     new import_client_dynamodb.ScanCommand({
       TableName: TABLE_NAME,

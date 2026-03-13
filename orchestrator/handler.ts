@@ -169,7 +169,7 @@ async function dispatchHandler(
 
   // Check active instances ------------------------------------------------
 
-  const MAX_CONCURRENT = 3;
+  const MAX_CONCURRENT = 1;
   const activeScan = await dynamo.send(
     new ScanCommand({
       TableName: TABLE_NAME,
