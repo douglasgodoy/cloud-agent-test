@@ -17,7 +17,7 @@ import {
   GetObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import { uploadToGcs, createTestMatrix, waitForTestMatrix, listGcsObjects, downloadGcsObject } from "./ftl-client";
+import { uploadToGcs, createTestMatrix, getTestMatrix, listGcsObjects, downloadGcsObject } from "./ftl-client";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -120,6 +120,8 @@ function buildUserData(params: Record<string, string>): string {
     "",
     "# Install agent-runner-ftl if not pre-baked",
     "if [ ! -f /usr/local/bin/agent-runner-ftl.sh ]; then",
+    "  echo 'Waiting for dpkg lock (unattended-upgrades)...'",
+    "  for i in $(seq 1 30); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; echo \"  lock held, waiting ($i/30)...\"; sleep 10; done",
     "  echo 'Installing dependencies...'",
     "  apt-get update -qq && apt-get install -y awscli git curl jq unzip nodejs",
     "  curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq",
@@ -311,7 +313,6 @@ async function dispatchHandler(
     LaunchTemplate: { LaunchTemplateId: LAUNCH_TEMPLATE_ID },
     MinCount: 1,
     MaxCount: 1,
-    SubnetId: SUBNET_ID,
     UserData: userData,
   };
 
@@ -455,29 +456,17 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
     }
 
     // -----------------------------------------------------------------------
-    // Firebase Test Lab trigger — waitForTestMatrix polls up to ~10 min.
-    // Lambda timeout must be 900s (max) to fit APK transfer + polling + artifacts.
+    // Firebase Test Lab trigger — starts FTL and returns immediately.
+    // The timeoutHandler (every 5 min) polls FTL status and finalizes.
     // -----------------------------------------------------------------------
     if (msg.type === "ftl-trigger") {
       try {
-        // Mark run as testing
-        await dynamo.send(
-          new UpdateItemCommand({
-            TableName: TABLE_NAME,
-            Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "testing" } },
-          }),
-        );
-
         // Download APKs from S3
         const [appApkObj, testApkObj] = await Promise.all([
           s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: msg.appApkKey! })),
           s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: msg.testApkKey! })),
         ]);
 
-        // Stream S3 body into Buffer
         async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
           const chunks: Buffer[] = [];
           for await (const chunk of stream) {
@@ -504,122 +493,36 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
           testApkGcs,
           deviceModel: "Pixel2.arm",
           apiLevel: "30",
-          timeout: "600s",
+          timeout: "900s",
           resultsBucket: GCS_BUCKET,
           resultsDir: `results/${msg.runId}`,
         });
 
-        // Poll until complete (up to 30 min — Lambda timeout must be set accordingly)
-        const ftlResult = await waitForTestMatrix(
-          GCP_SA_KEY_JSON,
-          GCP_PROJECT_ID,
-          testMatrixId,
-          (state) => console.log(`[FTL] ${msg.runId} matrix state: ${state}`),
-        );
+        console.log(`[FTL] Created test matrix ${testMatrixId} for run ${msg.runId} — polling deferred to timeoutHandler`);
 
-        // Write ftl-results.json back to S3
-        const ftlResultsJson = JSON.stringify({ testMatrixId, ...ftlResult }, null, 2);
-        await s3.send(
-          new PutObjectCommand({
-            Bucket: S3_BUCKET,
-            Key: `runs/${msg.runId}/ftl-results.json`,
-            Body: ftlResultsJson,
-            ContentType: "application/json",
-          }),
-        );
-
-        // Download FTL artifacts from GCS and mirror to S3
-        try {
-          const gcsPrefix = `results/${msg.runId}/`;
-          const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
-          // Filter to useful artifacts (logcat, XML results, instrumentation output, video)
-          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
-          const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
-          console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
-
-          let videoBuffer: Buffer | null = null;
-          for (const objName of artifacts) {
-            try {
-              const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
-              // Strip the results/{runId}/ prefix, keep device path + filename
-              const relPath = objName.replace(gcsPrefix, "");
-              await s3.send(new PutObjectCommand({
-                Bucket: S3_BUCKET,
-                Key: `runs/${msg.runId}/ftl-artifacts/${relPath}`,
-                Body: buf,
-              }));
-              console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
-              if (objName.endsWith("video.mp4")) {
-                videoBuffer = buf;
-              }
-            } catch (dlErr) {
-              console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
-            }
-          }
-
-          // Send test recording video to Telegram
-          if (videoBuffer) {
-            const passed = ftlResult.passed;
-            const emoji = passed ? "✅" : "❌";
-            const caption = [
-              `${emoji} *FTL Test Recording*`,
-              `*Branch:* ${msg.branch} | *Suite:* ${msg.testSuite}`,
-              `*Run ID:* \`${msg.runId}\``,
-            ].join("\n");
-            console.log(`[FTL] Sending video to Telegram (${videoBuffer.length} bytes)`);
-            await sendTelegramVideo(videoBuffer, caption);
-          }
-        } catch (artifactErr) {
-          console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);
-        }
-
-        // Final Telegram notification with pass/fail
-        const ftlStatus = ftlResult.passed ? "passed" : "failed";
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab ${ftlStatus}: ${ftlResult.details}`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? "",
-        });
-
-        // Update DynamoDB with final FTL status
+        // Save testMatrixId + metadata to DynamoDB; timeoutHandler will poll and finalize
         await dynamo.send(
           new UpdateItemCommand({
             TableName: TABLE_NAME,
             Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st, finishedAt = :fa",
+            UpdateExpression: "SET #st = :st, testMatrixId = :tm, ftlBranch = :br, ftlTestSuite = :ts, ftlS3Prefix = :sp, ftlHeadCommit = :hc",
             ExpressionAttributeNames: { "#st": "status" },
             ExpressionAttributeValues: {
-              ":st": { S: ftlStatus },
-              ":fa": { S: new Date().toISOString() },
+              ":st": { S: "testing" },
+              ":tm": { S: testMatrixId },
+              ":br": { S: msg.branch },
+              ":ts": { S: msg.testSuite ?? "default" },
+              ":sp": { S: msg.s3Prefix ?? "" },
+              ":hc": { S: msg.headCommit ?? "" },
             },
           }),
         );
-
-        // Store HEAD commit per branch for incremental AI diffs on next run
-        if (msg.headCommit) {
-          await dynamo.send(
-            new PutItemCommand({
-              TableName: TABLE_NAME,
-              Item: {
-                runId: { S: `lastCommit#${msg.branch}` },
-                headCommit: { S: msg.headCommit },
-                updatedAt: { S: new Date().toISOString() },
-                lastRunId: { S: msg.runId },
-              },
-            }),
-          );
-          console.log(`[AI] Stored last analyzed commit for ${msg.branch}: ${msg.headCommit}`);
-        }
       } catch (err) {
-        console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
-        // Write error result to S3 so EC2 poll loop can exit instead of hanging
+        console.error(`[FTL] Error starting FTL for run ${msg.runId}:`, err);
         const errorResult = JSON.stringify({
           state: "ERROR",
           passed: false,
-          details: `Lambda FTL processing error: ${err instanceof Error ? err.message : String(err)}`,
+          details: `Lambda FTL start error: ${err instanceof Error ? err.message : String(err)}`,
         }, null, 2);
         await s3.send(
           new PutObjectCommand({
@@ -642,7 +545,7 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
           }),
         ).catch(() => {});
       }
-      continue; // Do not fall through to normal result processing
+      continue;
     }
 
     const updateExprParts = [
@@ -721,6 +624,10 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
 const TIMEOUT_MINUTES = 90;
 
 export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
+  // --- Phase 1: Poll FTL status for runs in "testing" with a testMatrixId ---
+  await pollFtlRuns();
+
+  // --- Phase 2: Time out stale runs ---
   const cutoff = new Date(
     Date.now() - TIMEOUT_MINUTES * 60 * 1000,
   ).toISOString();
@@ -774,6 +681,150 @@ export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
   await sendTimeoutAlert({ runIds, instanceIds });
 
   console.log(`Timed out ${staleItems.length} stale run(s)`);
+}
+
+// ---------------------------------------------------------------------------
+// FTL Poller — checks "testing" runs with a testMatrixId (called every 5 min)
+// ---------------------------------------------------------------------------
+
+async function pollFtlRuns(): Promise<void> {
+  const scan = await dynamo.send(
+    new ScanCommand({
+      TableName: TABLE_NAME,
+      FilterExpression: "#st = :testing AND attribute_exists(testMatrixId)",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: { ":testing": { S: "testing" } },
+    }),
+  );
+
+  for (const item of scan.Items ?? []) {
+    const runId = item.runId?.S;
+    const testMatrixId = item.testMatrixId?.S;
+    if (!runId || !testMatrixId) continue;
+
+    try {
+      const matrix = await getTestMatrix(GCP_SA_KEY_JSON, GCP_PROJECT_ID, testMatrixId);
+      const state = matrix.state;
+      console.log(`[FTL-POLL] Run ${runId} matrix ${testMatrixId}: ${state}`);
+
+      // Still running — wait for next invocation
+      if (state !== "FINISHED" && state !== "ERROR" && state !== "INVALID" && state !== "UNSUPPORTED_ENVIRONMENT") {
+        continue;
+      }
+
+      // --- FTL finished — collect results ---
+      const passed = matrix.outcomeSummary === "SUCCESS";
+      const details = matrix.testExecutions
+        ?.map((e: any) => {
+          const msgs = e.testDetails?.progressMessages || [];
+          const lastMsg = msgs[msgs.length - 1] || "";
+          return `${e.state}/${e.outcome?.summary || matrix.outcomeSummary || "unknown"}: ${e.testDetails?.errorMessage || lastMsg || "ok"}`;
+        })
+        .join("; ") ?? state;
+
+      console.log(`[FTL-POLL] Run ${runId} finished: passed=${passed} details=${details}`);
+
+      // Write ftl-results.json to S3 (unblocks EC2 poll loop)
+      const ftlResultsJson = JSON.stringify({ testMatrixId, state, passed, details }, null, 2);
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: S3_BUCKET,
+          Key: `runs/${runId}/ftl-results.json`,
+          Body: ftlResultsJson,
+          ContentType: "application/json",
+        }),
+      );
+
+      // Download FTL artifacts from GCS and mirror to S3
+      const branch = item.ftlBranch?.S ?? "";
+      const testSuite = item.ftlTestSuite?.S ?? "default";
+      const headCommit = item.ftlHeadCommit?.S ?? "";
+      try {
+        const gcsPrefix = `results/${runId}/`;
+        const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
+        const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
+        const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
+        console.log(`[FTL-POLL] Downloading ${artifacts.length} artifacts from GCS`);
+
+        // Prioritize video download (it's the largest and most valuable artifact)
+        const videoArtifacts = artifacts.filter((n) => n.endsWith("video.mp4"));
+        const otherArtifacts = artifacts.filter((n) => !n.endsWith("video.mp4"));
+        const sortedArtifacts = [...videoArtifacts, ...otherArtifacts];
+
+        let videoBuffer: Buffer | null = null;
+        for (const objName of sortedArtifacts) {
+          try {
+            console.log(`[FTL-POLL] Downloading ${objName.replace(gcsPrefix, "")}...`);
+            const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
+            console.log(`[FTL-POLL] Downloaded ${objName.replace(gcsPrefix, "")} (${(buf.length / 1024 / 1024).toFixed(1)}MB)`);
+            const relPath = objName.replace(gcsPrefix, "");
+            await s3.send(new PutObjectCommand({
+              Bucket: S3_BUCKET,
+              Key: `runs/${runId}/ftl-artifacts/${relPath}`,
+              Body: buf,
+            }));
+            if (objName.endsWith("video.mp4")) videoBuffer = buf;
+          } catch (dlErr) {
+            console.warn(`[FTL-POLL] Failed to download artifact ${objName}:`, dlErr);
+          }
+        }
+
+        if (videoBuffer) {
+          const emoji = passed ? "✅" : "❌";
+          const caption = [
+            `${emoji} *FTL Test Recording*`,
+            `*Branch:* ${branch} | *Suite:* ${testSuite}`,
+            `*Run ID:* \`${runId}\``,
+          ].join("\n");
+          await sendTelegramVideo(videoBuffer, caption);
+        }
+      } catch (artifactErr) {
+        console.warn("[FTL-POLL] Failed to download FTL artifacts (non-fatal):", artifactErr);
+      }
+
+      // Telegram notification
+      const ftlStatus = passed ? "passed" : "failed";
+      await sendTelegramNotification({
+        runId,
+        branch,
+        testSuite,
+        status: `Firebase Test Lab ${ftlStatus}: ${details}`,
+        durationSeconds: 0,
+        s3Prefix: item.ftlS3Prefix?.S ?? "",
+      });
+
+      // Update DynamoDB
+      await dynamo.send(
+        new UpdateItemCommand({
+          TableName: TABLE_NAME,
+          Key: { runId: { S: runId } },
+          UpdateExpression: "SET #st = :st, finishedAt = :fa",
+          ExpressionAttributeNames: { "#st": "status" },
+          ExpressionAttributeValues: {
+            ":st": { S: ftlStatus },
+            ":fa": { S: new Date().toISOString() },
+          },
+        }),
+      );
+
+      // Store HEAD commit for incremental AI diffs
+      if (headCommit) {
+        await dynamo.send(
+          new PutItemCommand({
+            TableName: TABLE_NAME,
+            Item: {
+              runId: { S: `lastCommit#${branch}` },
+              headCommit: { S: headCommit },
+              updatedAt: { S: new Date().toISOString() },
+              lastRunId: { S: runId },
+            },
+          }),
+        );
+      }
+    } catch (err) {
+      console.error(`[FTL-POLL] Error checking run ${runId}:`, err);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

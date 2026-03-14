@@ -163,7 +163,7 @@ async function createTestMatrix(saKeyJson, projectId, opts) {
       androidInstrumentationTest: {
         appApk: { gcsPath: opts.appApkGcs },
         testApk: { gcsPath: opts.testApkGcs },
-        orchestratorOption: "DO_NOT_USE_ORCHESTRATOR"
+        orchestratorOption: "USE_ORCHESTRATOR"
       },
       testTimeout: opts.timeout || "1800s",
       disableVideoRecording: false
@@ -197,29 +197,6 @@ async function getTestMatrix(saKeyJson, projectId, testMatrixId) {
     { Authorization: `Bearer ${token}` }
   );
   return JSON.parse(resp);
-}
-async function waitForTestMatrix(saKeyJson, projectId, testMatrixId, onProgress) {
-  const POLL_INTERVAL_MS = 2e4;
-  const MAX_POLLS = 30;
-  for (let i = 0; i < MAX_POLLS; i++) {
-    const matrix = await getTestMatrix(saKeyJson, projectId, testMatrixId);
-    const state = matrix.state;
-    if (onProgress)
-      onProgress(`${state} (poll ${i + 1}/${MAX_POLLS})`);
-    if (state === "FINISHED" || state === "ERROR" || state === "INVALID" || state === "UNSUPPORTED_ENVIRONMENT") {
-      console.log(`[FTL] outcomeSummary: ${matrix.outcomeSummary}`);
-      console.log(`[FTL] testExecutions: ${JSON.stringify(matrix.testExecutions, null, 2)}`);
-      const passed = matrix.outcomeSummary === "SUCCESS";
-      const details = matrix.testExecutions.map((e) => {
-        const msgs = e.testDetails?.progressMessages || [];
-        const lastMsg = msgs[msgs.length - 1] || "";
-        return `${e.state}/${e.outcome?.summary || matrix.outcomeSummary || "unknown"}: ${e.testDetails?.errorMessage || lastMsg || "ok"}`;
-      }).join("; ");
-      return { state, passed, details };
-    }
-    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
-  }
-  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 10 min (Lambda limit)" };
 }
 
 // handler.ts
@@ -669,6 +646,8 @@ function buildUserData(params) {
     "",
     "# Install agent-runner-ftl if not pre-baked",
     "if [ ! -f /usr/local/bin/agent-runner-ftl.sh ]; then",
+    "  echo 'Waiting for dpkg lock (unattended-upgrades)...'",
+    '  for i in $(seq 1 30); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; echo "  lock held, waiting ($i/30)..."; sleep 10; done',
     "  echo 'Installing dependencies...'",
     "  apt-get update -qq && apt-get install -y awscli git curl jq unzip nodejs",
     "  curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq",
@@ -814,7 +793,6 @@ async function dispatchHandler(event) {
     LaunchTemplate: { LaunchTemplateId: LAUNCH_TEMPLATE_ID },
     MinCount: 1,
     MaxCount: 1,
-    SubnetId: SUBNET_ID,
     UserData: userData
   };
   if (body.ami_id) {
@@ -903,15 +881,6 @@ async function resultsHandler(event) {
     }
     if (msg.type === "ftl-trigger") {
       try {
-        await dynamo.send(
-          new import_client_dynamodb.UpdateItemCommand({
-            TableName: TABLE_NAME,
-            Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "testing" } }
-          })
-        );
         const [appApkObj, testApkObj] = await Promise.all([
           s3.send(new import_client_s3.GetObjectCommand({ Bucket: S3_BUCKET2, Key: msg.appApkKey })),
           s3.send(new import_client_s3.GetObjectCommand({ Bucket: S3_BUCKET2, Key: msg.testApkKey }))
@@ -937,104 +906,33 @@ async function resultsHandler(event) {
           testApkGcs,
           deviceModel: "Pixel2.arm",
           apiLevel: "30",
-          timeout: "600s",
+          timeout: "900s",
           resultsBucket: GCS_BUCKET,
           resultsDir: `results/${msg.runId}`
         });
-        const ftlResult = await waitForTestMatrix(
-          GCP_SA_KEY_JSON,
-          GCP_PROJECT_ID,
-          testMatrixId,
-          (state) => console.log(`[FTL] ${msg.runId} matrix state: ${state}`)
-        );
-        const ftlResultsJson = JSON.stringify({ testMatrixId, ...ftlResult }, null, 2);
-        await s3.send(
-          new import_client_s3.PutObjectCommand({
-            Bucket: S3_BUCKET2,
-            Key: `runs/${msg.runId}/ftl-results.json`,
-            Body: ftlResultsJson,
-            ContentType: "application/json"
-          })
-        );
-        try {
-          const gcsPrefix = `results/${msg.runId}/`;
-          const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
-          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
-          const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
-          console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
-          let videoBuffer = null;
-          for (const objName of artifacts) {
-            try {
-              const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
-              const relPath = objName.replace(gcsPrefix, "");
-              await s3.send(new import_client_s3.PutObjectCommand({
-                Bucket: S3_BUCKET2,
-                Key: `runs/${msg.runId}/ftl-artifacts/${relPath}`,
-                Body: buf
-              }));
-              console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
-              if (objName.endsWith("video.mp4")) {
-                videoBuffer = buf;
-              }
-            } catch (dlErr) {
-              console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
-            }
-          }
-          if (videoBuffer) {
-            const passed = ftlResult.passed;
-            const emoji = passed ? "\u2705" : "\u274C";
-            const caption = [
-              `${emoji} *FTL Test Recording*`,
-              `*Branch:* ${msg.branch} | *Suite:* ${msg.testSuite}`,
-              `*Run ID:* \`${msg.runId}\``
-            ].join("\n");
-            console.log(`[FTL] Sending video to Telegram (${videoBuffer.length} bytes)`);
-            await sendTelegramVideo(videoBuffer, caption);
-          }
-        } catch (artifactErr) {
-          console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);
-        }
-        const ftlStatus = ftlResult.passed ? "passed" : "failed";
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab ${ftlStatus}: ${ftlResult.details}`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? ""
-        });
+        console.log(`[FTL] Created test matrix ${testMatrixId} for run ${msg.runId} \u2014 polling deferred to timeoutHandler`);
         await dynamo.send(
           new import_client_dynamodb.UpdateItemCommand({
             TableName: TABLE_NAME,
             Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st, finishedAt = :fa",
+            UpdateExpression: "SET #st = :st, testMatrixId = :tm, ftlBranch = :br, ftlTestSuite = :ts, ftlS3Prefix = :sp, ftlHeadCommit = :hc",
             ExpressionAttributeNames: { "#st": "status" },
             ExpressionAttributeValues: {
-              ":st": { S: ftlStatus },
-              ":fa": { S: (/* @__PURE__ */ new Date()).toISOString() }
+              ":st": { S: "testing" },
+              ":tm": { S: testMatrixId },
+              ":br": { S: msg.branch },
+              ":ts": { S: msg.testSuite ?? "default" },
+              ":sp": { S: msg.s3Prefix ?? "" },
+              ":hc": { S: msg.headCommit ?? "" }
             }
           })
         );
-        if (msg.headCommit) {
-          await dynamo.send(
-            new import_client_dynamodb.PutItemCommand({
-              TableName: TABLE_NAME,
-              Item: {
-                runId: { S: `lastCommit#${msg.branch}` },
-                headCommit: { S: msg.headCommit },
-                updatedAt: { S: (/* @__PURE__ */ new Date()).toISOString() },
-                lastRunId: { S: msg.runId }
-              }
-            })
-          );
-          console.log(`[AI] Stored last analyzed commit for ${msg.branch}: ${msg.headCommit}`);
-        }
       } catch (err) {
-        console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
+        console.error(`[FTL] Error starting FTL for run ${msg.runId}:`, err);
         const errorResult = JSON.stringify({
           state: "ERROR",
           passed: false,
-          details: `Lambda FTL processing error: ${err instanceof Error ? err.message : String(err)}`
+          details: `Lambda FTL start error: ${err instanceof Error ? err.message : String(err)}`
         }, null, 2);
         await s3.send(
           new import_client_s3.PutObjectCommand({
@@ -1127,6 +1025,7 @@ async function resultsHandler(event) {
 }
 var TIMEOUT_MINUTES = 90;
 async function timeoutHandler(_event) {
+  await pollFtlRuns();
   const cutoff = new Date(
     Date.now() - TIMEOUT_MINUTES * 60 * 1e3
   ).toISOString();
@@ -1169,6 +1068,124 @@ async function timeoutHandler(_event) {
   }
   await sendTimeoutAlert({ runIds, instanceIds });
   console.log(`Timed out ${staleItems.length} stale run(s)`);
+}
+async function pollFtlRuns() {
+  const scan = await dynamo.send(
+    new import_client_dynamodb.ScanCommand({
+      TableName: TABLE_NAME,
+      FilterExpression: "#st = :testing AND attribute_exists(testMatrixId)",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: { ":testing": { S: "testing" } }
+    })
+  );
+  for (const item of scan.Items ?? []) {
+    const runId = item.runId?.S;
+    const testMatrixId = item.testMatrixId?.S;
+    if (!runId || !testMatrixId)
+      continue;
+    try {
+      const matrix = await getTestMatrix(GCP_SA_KEY_JSON, GCP_PROJECT_ID, testMatrixId);
+      const state = matrix.state;
+      console.log(`[FTL-POLL] Run ${runId} matrix ${testMatrixId}: ${state}`);
+      if (state !== "FINISHED" && state !== "ERROR" && state !== "INVALID" && state !== "UNSUPPORTED_ENVIRONMENT") {
+        continue;
+      }
+      const passed = matrix.outcomeSummary === "SUCCESS";
+      const details = matrix.testExecutions?.map((e) => {
+        const msgs = e.testDetails?.progressMessages || [];
+        const lastMsg = msgs[msgs.length - 1] || "";
+        return `${e.state}/${e.outcome?.summary || matrix.outcomeSummary || "unknown"}: ${e.testDetails?.errorMessage || lastMsg || "ok"}`;
+      }).join("; ") ?? state;
+      console.log(`[FTL-POLL] Run ${runId} finished: passed=${passed} details=${details}`);
+      const ftlResultsJson = JSON.stringify({ testMatrixId, state, passed, details }, null, 2);
+      await s3.send(
+        new import_client_s3.PutObjectCommand({
+          Bucket: S3_BUCKET2,
+          Key: `runs/${runId}/ftl-results.json`,
+          Body: ftlResultsJson,
+          ContentType: "application/json"
+        })
+      );
+      const branch = item.ftlBranch?.S ?? "";
+      const testSuite = item.ftlTestSuite?.S ?? "default";
+      const headCommit = item.ftlHeadCommit?.S ?? "";
+      try {
+        const gcsPrefix = `results/${runId}/`;
+        const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
+        const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
+        const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
+        console.log(`[FTL-POLL] Downloading ${artifacts.length} artifacts from GCS`);
+        const videoArtifacts = artifacts.filter((n) => n.endsWith("video.mp4"));
+        const otherArtifacts = artifacts.filter((n) => !n.endsWith("video.mp4"));
+        const sortedArtifacts = [...videoArtifacts, ...otherArtifacts];
+        let videoBuffer = null;
+        for (const objName of sortedArtifacts) {
+          try {
+            console.log(`[FTL-POLL] Downloading ${objName.replace(gcsPrefix, "")}...`);
+            const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
+            console.log(`[FTL-POLL] Downloaded ${objName.replace(gcsPrefix, "")} (${(buf.length / 1024 / 1024).toFixed(1)}MB)`);
+            const relPath = objName.replace(gcsPrefix, "");
+            await s3.send(new import_client_s3.PutObjectCommand({
+              Bucket: S3_BUCKET2,
+              Key: `runs/${runId}/ftl-artifacts/${relPath}`,
+              Body: buf
+            }));
+            if (objName.endsWith("video.mp4"))
+              videoBuffer = buf;
+          } catch (dlErr) {
+            console.warn(`[FTL-POLL] Failed to download artifact ${objName}:`, dlErr);
+          }
+        }
+        if (videoBuffer) {
+          const emoji = passed ? "\u2705" : "\u274C";
+          const caption = [
+            `${emoji} *FTL Test Recording*`,
+            `*Branch:* ${branch} | *Suite:* ${testSuite}`,
+            `*Run ID:* \`${runId}\``
+          ].join("\n");
+          await sendTelegramVideo(videoBuffer, caption);
+        }
+      } catch (artifactErr) {
+        console.warn("[FTL-POLL] Failed to download FTL artifacts (non-fatal):", artifactErr);
+      }
+      const ftlStatus = passed ? "passed" : "failed";
+      await sendTelegramNotification({
+        runId,
+        branch,
+        testSuite,
+        status: `Firebase Test Lab ${ftlStatus}: ${details}`,
+        durationSeconds: 0,
+        s3Prefix: item.ftlS3Prefix?.S ?? ""
+      });
+      await dynamo.send(
+        new import_client_dynamodb.UpdateItemCommand({
+          TableName: TABLE_NAME,
+          Key: { runId: { S: runId } },
+          UpdateExpression: "SET #st = :st, finishedAt = :fa",
+          ExpressionAttributeNames: { "#st": "status" },
+          ExpressionAttributeValues: {
+            ":st": { S: ftlStatus },
+            ":fa": { S: (/* @__PURE__ */ new Date()).toISOString() }
+          }
+        })
+      );
+      if (headCommit) {
+        await dynamo.send(
+          new import_client_dynamodb.PutItemCommand({
+            TableName: TABLE_NAME,
+            Item: {
+              runId: { S: `lastCommit#${branch}` },
+              headCommit: { S: headCommit },
+              updatedAt: { S: (/* @__PURE__ */ new Date()).toISOString() },
+              lastRunId: { S: runId }
+            }
+          })
+        );
+      }
+    } catch (err) {
+      console.error(`[FTL-POLL] Error checking run ${runId}:`, err);
+    }
+  }
 }
 async function handler(event) {
   const routeKey = event.routeKey ?? `${event.requestContext?.http?.method} ${event.requestContext?.http?.path}`;
