@@ -345,7 +345,7 @@ async function sendTelegramNotification(result) {
 \u{1F9EA} AI Tests MR: ${result.aiTestsMrUrl}`;
   } else if (result.aiTestsBranch) {
     text += `
-\u{1F9EA} AI Tests: https://git.cubos.io/confianca/confianca/-/tree/${result.aiTestsBranch}`;
+\u{1F9EA} AI Tests: https://git.cubos.io/confianca/confianca-app/-/tree/${result.aiTestsBranch}`;
   }
   await sendTelegramMessage(text);
 }
@@ -403,17 +403,6 @@ Content-Type: video/mp4\r
   } catch (err) {
     console.error("Telegram sendVideo error:", err);
   }
-}
-async function sendConcurrencyWarning(params) {
-  const text = [
-    `\u26A0\uFE0F *Cost Warning \u2014 High Concurrency*`,
-    "",
-    `*${params.activeCount} instances* already running.`,
-    `Launching another for *${params.branch}* (${params.testSuite}).`,
-    "",
-    `\u{1F4B0} Estimated burn rate: ~$${(params.activeCount * COST_PER_HOUR).toFixed(2)}/hr`
-  ].join("\n");
-  await sendTelegramMessage(text);
 }
 async function sendTimeoutAlert(params) {
   const costPerInstance = estimateCost(30 * 60);
@@ -722,17 +711,33 @@ async function dispatchHandler(event) {
     console.log(`Auto-terminated stale launching run ${staleRunId} (>${STALE_LAUNCHING_MINUTES}min)`);
   }
   const activeCount = activeItems.length - staleRuns.length;
-  if (activeCount >= MAX_CONCURRENT) {
-    return jsonResponse2(429, {
-      message: `Too many active runs (${activeCount}/${MAX_CONCURRENT}). Wait for current runs to finish.`
-    });
-  }
-  if (activeCount > 0) {
-    await sendConcurrencyWarning({
-      activeCount,
-      branch: body.branch,
-      testSuite: body.test_suite ?? "default"
-    });
+  const activeRuns = activeItems.filter(
+    (item) => !staleRuns.includes(item)
+  );
+  for (const item of activeRuns) {
+    const oldRunId = item.runId?.S;
+    const oldInstanceId = item.instanceId?.S;
+    if (!oldRunId)
+      continue;
+    if (oldInstanceId && oldInstanceId !== "") {
+      try {
+        await ec2.send(
+          new import_client_ec2.TerminateInstancesCommand({ InstanceIds: [oldInstanceId] })
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate superseded instance ${oldInstanceId}:`, e);
+      }
+    }
+    await dynamo.send(
+      new import_client_dynamodb.UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: oldRunId } },
+        UpdateExpression: "SET #st = :superseded",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":superseded": { S: "superseded" } }
+      })
+    );
+    console.log(`Superseded active run ${oldRunId} (instance ${oldInstanceId ?? "none"}) for new run on ${body.branch}`);
   }
   const runId = v4_default();
   const startedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -1119,31 +1124,52 @@ async function pollFtlRuns() {
         const otherArtifacts = artifacts.filter((n) => !n.endsWith("video.mp4"));
         const sortedArtifacts = [...videoArtifacts, ...otherArtifacts];
         let videoBuffer = null;
+        let videoS3Key = null;
         for (const objName of sortedArtifacts) {
           try {
             console.log(`[FTL-POLL] Downloading ${objName.replace(gcsPrefix, "")}...`);
             const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
             console.log(`[FTL-POLL] Downloaded ${objName.replace(gcsPrefix, "")} (${(buf.length / 1024 / 1024).toFixed(1)}MB)`);
             const relPath = objName.replace(gcsPrefix, "");
+            const s3Key = `runs/${runId}/ftl-artifacts/${relPath}`;
             await s3.send(new import_client_s3.PutObjectCommand({
               Bucket: S3_BUCKET2,
-              Key: `runs/${runId}/ftl-artifacts/${relPath}`,
+              Key: s3Key,
               Body: buf
             }));
-            if (objName.endsWith("video.mp4"))
+            if (objName.endsWith("video.mp4")) {
               videoBuffer = buf;
+              videoS3Key = s3Key;
+            }
           } catch (dlErr) {
             console.warn(`[FTL-POLL] Failed to download artifact ${objName}:`, dlErr);
           }
         }
-        if (videoBuffer) {
+        if (videoBuffer && videoS3Key) {
           const emoji = passed ? "\u2705" : "\u274C";
           const caption = [
             `${emoji} *FTL Test Recording*`,
             `*Branch:* ${branch} | *Suite:* ${testSuite}`,
             `*Run ID:* \`${runId}\``
           ].join("\n");
-          await sendTelegramVideo(videoBuffer, caption);
+          const MAX_TELEGRAM_SIZE = 49 * 1024 * 1024;
+          if (videoBuffer.length <= MAX_TELEGRAM_SIZE) {
+            await sendTelegramVideo(videoBuffer, caption);
+          } else {
+            console.log(`[FTL-POLL] Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(1)}MB), sending presigned URL`);
+            const videoUrl = await (0, import_s3_request_presigner.getSignedUrl)(
+              s3,
+              new import_client_s3.GetObjectCommand({ Bucket: S3_BUCKET2, Key: videoS3Key }),
+              { expiresIn: 7 * 24 * 3600 }
+            );
+            const text = [
+              caption,
+              "",
+              `\u{1F4CE} Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(0)}MB)`,
+              `[Download Recording](${videoUrl})`
+            ].join("\n");
+            await sendTelegramMessage(text);
+          }
         }
       } catch (artifactErr) {
         console.warn("[FTL-POLL] Failed to download FTL artifacts (non-fatal):", artifactErr);

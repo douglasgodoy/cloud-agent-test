@@ -9,7 +9,7 @@ set -Eeuo pipefail
 
 RUN_ID=${RUN_ID:-$(date +%s)}
 REPO_URL=${REPO_URL:?REPO_URL is required}
-REPO_BRANCH=${REPO_BRANCH:-develop}
+REPO_BRANCH=${REPO_BRANCH:-homolog}
 TEST_SUITE=${TEST_SUITE:-all}
 S3_BUCKET=${S3_BUCKET:?S3_BUCKET is required}
 RESULT_QUEUE_URL=${RESULT_QUEUE_URL:-}
@@ -307,6 +307,30 @@ ai_generate_tests() {
     local dest="${FLUTTER_DIR}/integration_test/ai_generated/"
     mkdir -p "$dest"
     cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
+
+    # Inject import into app_test.dart so AI-generated tests are included in the APK
+    local app_test="${FLUTTER_DIR}/integration_test/app_test.dart"
+    if [ -f "$app_test" ]; then
+      local import_line="import 'ai_generated/ai_generated_test.dart' as ai_generated;"
+      if ! grep -qF 'ai_generated/ai_generated_test.dart' "$app_test"; then
+        echo "[AI] Injecting AI-generated test import into app_test.dart"
+        # Add import at the top (after existing imports)
+        sed -i "/^import /a\\$import_line" "$app_test"
+        # Add call in main() body — find the last test group/call and append after it
+        # We look for the closing of main() and insert before it
+        if grep -qF 'ai_generated.main()' "$app_test"; then
+          echo "[AI] ai_generated.main() call already exists"
+        else
+          # Insert ai_generated.main() before the last closing brace of the file
+          sed -i '$ s/}/  ai_generated.main();\n}/' "$app_test"
+          echo "[AI] Injected ai_generated.main() call into app_test.dart"
+        fi
+      else
+        echo "[AI] app_test.dart already imports AI-generated tests"
+      fi
+    else
+      echo "[AI] WARNING: app_test.dart not found at ${app_test} — AI tests won't run in FTL"
+    fi
   fi
 }
 
@@ -325,7 +349,7 @@ commit_generated_tests() {
   local branch_name="ai-tests/${RUN_ID}"
   local gitlab_host
   gitlab_host=$(echo "$REPO_URL" | sed -n 's|https://[^@]*@\([^/]*\)/.*|\1|p')
-  local project_path="confianca%2Fconfianca"
+  local project_path="confianca%2Fconfianca-app"
   local push_url
   push_url=$(echo "$REPO_URL" | sed "s|https://[^@]*@|https://cloud-agent-push:${GIT_PUSH_TOKEN}@|")
 
@@ -355,7 +379,7 @@ commit_generated_tests() {
     -H "Content-Type: application/json" \
     -d "$(jq -n \
       --arg source_branch "$branch_name" \
-      --arg target_branch "develop" \
+      --arg target_branch "homolog" \
       --arg title "$mr_title" \
       --argjson remove_source_branch true \
       --arg labels "ai-generated" \

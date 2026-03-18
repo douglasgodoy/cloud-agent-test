@@ -67,7 +67,7 @@ function artifactConsoleUrl(runId: string): string {
 // Telegram
 // ---------------------------------------------------------------------------
 
-async function sendTelegramMessage(
+export async function sendTelegramMessage(
   text: string,
   retries = 2,
 ): Promise<void> {
@@ -144,7 +144,7 @@ export async function sendTelegramNotification(
   if (result.aiTestsMrUrl) {
     text += `\n🧪 AI Tests MR: ${result.aiTestsMrUrl}`;
   } else if (result.aiTestsBranch) {
-    text += `\n🧪 AI Tests: https://git.cubos.io/confianca/confianca/-/tree/${result.aiTestsBranch}`;
+    text += `\n🧪 AI Tests: https://git.cubos.io/confianca/confianca-app/-/tree/${result.aiTestsBranch}`;
   }
 
   await sendTelegramMessage(text);

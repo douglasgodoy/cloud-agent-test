@@ -23,6 +23,7 @@ import { v4 as uuidv4 } from "uuid";
 import {
   sendTelegramNotification,
   sendTelegramVideo,
+  sendTelegramMessage,
   sendLaunchNotification,
   sendConcurrencyWarning,
   sendTimeoutAlert,
@@ -230,18 +231,37 @@ async function dispatchHandler(
 
   const activeCount = activeItems.length - staleRuns.length;
 
-  if (activeCount >= MAX_CONCURRENT) {
-    return jsonResponse(429, {
-      message: `Too many active runs (${activeCount}/${MAX_CONCURRENT}). Wait for current runs to finish.`,
-    });
-  }
+  // If there are active runs, terminate them and start fresh with latest changes
+  const activeRuns = activeItems.filter(
+    (item) => !staleRuns.includes(item),
+  );
 
-  if (activeCount > 0) {
-    await sendConcurrencyWarning({
-      activeCount,
-      branch: body.branch,
-      testSuite: body.test_suite ?? "default",
-    });
+  for (const item of activeRuns) {
+    const oldRunId = item.runId?.S;
+    const oldInstanceId = item.instanceId?.S;
+    if (!oldRunId) continue;
+
+    if (oldInstanceId && oldInstanceId !== "") {
+      try {
+        await ec2.send(
+          new TerminateInstancesCommand({ InstanceIds: [oldInstanceId] }),
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate superseded instance ${oldInstanceId}:`, e);
+      }
+    }
+
+    await dynamo.send(
+      new UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: oldRunId } },
+        UpdateExpression: "SET #st = :superseded",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":superseded": { S: "superseded" } },
+      }),
+    );
+
+    console.log(`Superseded active run ${oldRunId} (instance ${oldInstanceId ?? "none"}) for new run on ${body.branch}`);
   }
 
   const runId = uuidv4();
@@ -752,31 +772,54 @@ async function pollFtlRuns(): Promise<void> {
         const sortedArtifacts = [...videoArtifacts, ...otherArtifacts];
 
         let videoBuffer: Buffer | null = null;
+        let videoS3Key: string | null = null;
         for (const objName of sortedArtifacts) {
           try {
             console.log(`[FTL-POLL] Downloading ${objName.replace(gcsPrefix, "")}...`);
             const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
             console.log(`[FTL-POLL] Downloaded ${objName.replace(gcsPrefix, "")} (${(buf.length / 1024 / 1024).toFixed(1)}MB)`);
             const relPath = objName.replace(gcsPrefix, "");
+            const s3Key = `runs/${runId}/ftl-artifacts/${relPath}`;
             await s3.send(new PutObjectCommand({
               Bucket: S3_BUCKET,
-              Key: `runs/${runId}/ftl-artifacts/${relPath}`,
+              Key: s3Key,
               Body: buf,
             }));
-            if (objName.endsWith("video.mp4")) videoBuffer = buf;
+            if (objName.endsWith("video.mp4")) {
+              videoBuffer = buf;
+              videoS3Key = s3Key;
+            }
           } catch (dlErr) {
             console.warn(`[FTL-POLL] Failed to download artifact ${objName}:`, dlErr);
           }
         }
 
-        if (videoBuffer) {
+        if (videoBuffer && videoS3Key) {
           const emoji = passed ? "✅" : "❌";
           const caption = [
             `${emoji} *FTL Test Recording*`,
             `*Branch:* ${branch} | *Suite:* ${testSuite}`,
             `*Run ID:* \`${runId}\``,
           ].join("\n");
-          await sendTelegramVideo(videoBuffer, caption);
+
+          const MAX_TELEGRAM_SIZE = 49 * 1024 * 1024; // 49MB (Telegram limit is 50MB)
+          if (videoBuffer.length <= MAX_TELEGRAM_SIZE) {
+            await sendTelegramVideo(videoBuffer, caption);
+          } else {
+            console.log(`[FTL-POLL] Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(1)}MB), sending presigned URL`);
+            const videoUrl = await getSignedUrl(
+              s3,
+              new GetObjectCommand({ Bucket: S3_BUCKET, Key: videoS3Key }),
+              { expiresIn: 7 * 24 * 3600 },
+            );
+            const text = [
+              caption,
+              "",
+              `📎 Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(0)}MB)`,
+              `[Download Recording](${videoUrl})`,
+            ].join("\n");
+            await sendTelegramMessage(text);
+          }
         }
       } catch (artifactErr) {
         console.warn("[FTL-POLL] Failed to download FTL artifacts (non-fatal):", artifactErr);
