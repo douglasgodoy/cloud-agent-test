@@ -17,11 +17,13 @@ import {
   GetObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import { uploadToGcs, createTestMatrix, waitForTestMatrix, listGcsObjects, downloadGcsObject } from "./ftl-client";
+import { uploadToGcs, createTestMatrix, getTestMatrix, listGcsObjects, downloadGcsObject } from "./ftl-client";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { v4 as uuidv4 } from "uuid";
 import {
   sendTelegramNotification,
+  sendTelegramVideo,
+  sendTelegramMessage,
   sendLaunchNotification,
   sendConcurrencyWarning,
   sendTimeoutAlert,
@@ -53,6 +55,12 @@ const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID ?? "";
 const AI_PROVIDER_ENV = process.env.AI_PROVIDER ?? "claude";
 const AI_MODEL_ENV = process.env.AI_MODEL ?? "claude-sonnet-4-6";
 const AI_API_KEY_ENV = process.env.AI_API_KEY ?? "";
+const E2E_TEST_CPF = process.env.E2E_TEST_CPF ?? "";
+const E2E_TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? "";
+const E2E_TEST_DOB = process.env.E2E_TEST_DOB ?? "";
+const E2E_TEST_PHONE = process.env.E2E_TEST_PHONE ?? "";
+const PROJECT_SUBDIR = process.env.PROJECT_SUBDIR ?? "";
+const GIT_PUSH_TOKEN = process.env.GIT_PUSH_TOKEN ?? "";
 const GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
 const GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW
   ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8")
@@ -113,6 +121,8 @@ function buildUserData(params: Record<string, string>): string {
     "",
     "# Install agent-runner-ftl if not pre-baked",
     "if [ ! -f /usr/local/bin/agent-runner-ftl.sh ]; then",
+    "  echo 'Waiting for dpkg lock (unattended-upgrades)...'",
+    "  for i in $(seq 1 30); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; echo \"  lock held, waiting ($i/30)...\"; sleep 10; done",
     "  echo 'Installing dependencies...'",
     "  apt-get update -qq && apt-get install -y awscli git curl jq unzip nodejs",
     "  curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq",
@@ -163,31 +173,95 @@ async function dispatchHandler(
 
   // Check active instances ------------------------------------------------
 
-  const MAX_CONCURRENT = 3;
+  const MAX_CONCURRENT = 1;
+  const STALE_LAUNCHING_MINUTES = 15;
+
   const activeScan = await dynamo.send(
     new ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching",
+      FilterExpression: "#st IN (:launching, :running)",
       ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: { ":launching": { S: "launching" } },
-      Select: "COUNT",
+      ExpressionAttributeValues: {
+        ":launching": { S: "launching" },
+        ":running": { S: "running" },
+      },
     }),
   );
 
-  const activeCount = activeScan.Count ?? 0;
+  const activeItems = activeScan.Items ?? [];
+  const staleCutoff = new Date(
+    Date.now() - STALE_LAUNCHING_MINUTES * 60 * 1000,
+  ).toISOString();
 
-  if (activeCount >= MAX_CONCURRENT) {
-    return jsonResponse(429, {
-      message: `Too many active runs (${activeCount}/${MAX_CONCURRENT}). Wait for current runs to finish.`,
-    });
+  // Auto-terminate runs stuck in "launching" for too long
+  const staleRuns = activeItems.filter(
+    (item) =>
+      item.status?.S === "launching" &&
+      item.startedAt?.S &&
+      item.startedAt.S < staleCutoff,
+  );
+
+  for (const item of staleRuns) {
+    const staleRunId = item.runId?.S;
+    const staleInstanceId = item.instanceId?.S;
+    if (!staleRunId) continue;
+
+    if (staleInstanceId) {
+      try {
+        await ec2.send(
+          new TerminateInstancesCommand({ InstanceIds: [staleInstanceId] }),
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate stale instance ${staleInstanceId}:`, e);
+      }
+    }
+
+    await dynamo.send(
+      new UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: staleRunId } },
+        UpdateExpression: "SET #st = :timeout",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":timeout": { S: "timeout" } },
+      }),
+    );
+
+    console.log(`Auto-terminated stale launching run ${staleRunId} (>${STALE_LAUNCHING_MINUTES}min)`);
   }
 
-  if (activeCount > 0) {
-    await sendConcurrencyWarning({
-      activeCount,
-      branch: body.branch,
-      testSuite: body.test_suite ?? "default",
-    });
+  const activeCount = activeItems.length - staleRuns.length;
+
+  // If there are active runs, terminate them and start fresh with latest changes
+  const activeRuns = activeItems.filter(
+    (item) => !staleRuns.includes(item),
+  );
+
+  for (const item of activeRuns) {
+    const oldRunId = item.runId?.S;
+    const oldInstanceId = item.instanceId?.S;
+    if (!oldRunId) continue;
+
+    if (oldInstanceId && oldInstanceId !== "") {
+      try {
+        await ec2.send(
+          new TerminateInstancesCommand({ InstanceIds: [oldInstanceId] }),
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate superseded instance ${oldInstanceId}:`, e);
+      }
+    }
+
+    await dynamo.send(
+      new UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: oldRunId } },
+        UpdateExpression: "SET #st = :superseded",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":superseded": { S: "superseded" } },
+      }),
+    );
+
+    console.log(`Superseded active run ${oldRunId} (instance ${oldInstanceId ?? "none"}) for new run on ${body.branch}`);
   }
 
   const runId = uuidv4();
@@ -206,9 +280,28 @@ async function dispatchHandler(
         testSuite: { S: testSuite },
         startedAt: { S: startedAt },
         instanceId: { S: "" },
+        ttl: { N: String(Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60) },
       },
     }),
   );
+
+  // Look up last analyzed commit for this branch ---------------------------
+
+  let lastAiCommit = "";
+  try {
+    const sentinel = await dynamo.send(
+      new GetItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: `lastCommit#${body.branch}` } },
+      }),
+    );
+    lastAiCommit = sentinel.Item?.headCommit?.S ?? "";
+    if (lastAiCommit) {
+      console.log(`[AI] Last analyzed commit for ${body.branch}: ${lastAiCommit}`);
+    }
+  } catch (err) {
+    console.warn("[AI] Failed to look up last analyzed commit:", err);
+  }
 
   // Launch EC2 instance ----------------------------------------------------
 
@@ -227,13 +320,19 @@ async function dispatchHandler(
     AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
     AI_API_KEY: AI_API_KEY_ENV,
     MAIN_BRANCH: body.main_branch ?? "main",
+    LAST_AI_COMMIT: lastAiCommit,
+    E2E_TEST_CPF,
+    E2E_TEST_PASSWORD,
+    E2E_TEST_DOB,
+    E2E_TEST_PHONE,
+    PROJECT_SUBDIR,
+    GIT_PUSH_TOKEN,
   });
 
   const runParams: RunInstancesCommandInput = {
     LaunchTemplate: { LaunchTemplateId: LAUNCH_TEMPLATE_ID },
     MinCount: 1,
     MaxCount: 1,
-    SubnetId: SUBNET_ID,
     UserData: userData,
   };
 
@@ -361,6 +460,9 @@ interface ResultMessage {
   type?: string;            // "ftl-trigger" for Firebase Test Lab messages
   appApkKey?: string;       // S3 key for app APK (ftl-trigger)
   testApkKey?: string;      // S3 key for test APK (ftl-trigger)
+  headCommit?: string;      // Git HEAD SHA at build time — stored per branch for incremental AI diffs
+  aiTestsBranch?: string;   // Branch where AI-generated tests were pushed
+  aiTestsMrUrl?: string;    // URL of the MR/PR opened for AI-generated tests
 }
 
 export async function resultsHandler(event: SQSEvent): Promise<void> {
@@ -374,29 +476,17 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
     }
 
     // -----------------------------------------------------------------------
-    // Firebase Test Lab trigger — NOTE: waitForTestMatrix polls up to 30 min.
-    // The confianca-orchestrator-results Lambda must have a timeout >= 31 min.
+    // Firebase Test Lab trigger — starts FTL and returns immediately.
+    // The timeoutHandler (every 5 min) polls FTL status and finalizes.
     // -----------------------------------------------------------------------
     if (msg.type === "ftl-trigger") {
       try {
-        // Mark run as testing
-        await dynamo.send(
-          new UpdateItemCommand({
-            TableName: TABLE_NAME,
-            Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "testing" } },
-          }),
-        );
-
         // Download APKs from S3
         const [appApkObj, testApkObj] = await Promise.all([
           s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: msg.appApkKey! })),
           s3.send(new GetObjectCommand({ Bucket: S3_BUCKET, Key: msg.testApkKey! })),
         ]);
 
-        // Stream S3 body into Buffer
         async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
           const chunks: Buffer[] = [];
           for await (const chunk of stream) {
@@ -423,80 +513,45 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
           testApkGcs,
           deviceModel: "Pixel2.arm",
           apiLevel: "30",
-          timeout: "1800s",
+          timeout: "900s",
           resultsBucket: GCS_BUCKET,
           resultsDir: `results/${msg.runId}`,
         });
 
-        // Notify Telegram that FTL has started
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab started (matrix: ${testMatrixId})`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? "",
-        });
+        console.log(`[FTL] Created test matrix ${testMatrixId} for run ${msg.runId} — polling deferred to timeoutHandler`);
 
-        // Poll until complete (up to 30 min — Lambda timeout must be set accordingly)
-        const ftlResult = await waitForTestMatrix(
-          GCP_SA_KEY_JSON,
-          GCP_PROJECT_ID,
-          testMatrixId,
-          (state) => console.log(`[FTL] ${msg.runId} matrix state: ${state}`),
+        // Save testMatrixId + metadata to DynamoDB; timeoutHandler will poll and finalize
+        await dynamo.send(
+          new UpdateItemCommand({
+            TableName: TABLE_NAME,
+            Key: { runId: { S: msg.runId } },
+            UpdateExpression: "SET #st = :st, testMatrixId = :tm, ftlBranch = :br, ftlTestSuite = :ts, ftlS3Prefix = :sp, ftlHeadCommit = :hc",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: {
+              ":st": { S: "testing" },
+              ":tm": { S: testMatrixId },
+              ":br": { S: msg.branch },
+              ":ts": { S: msg.testSuite ?? "default" },
+              ":sp": { S: msg.s3Prefix ?? "" },
+              ":hc": { S: msg.headCommit ?? "" },
+            },
+          }),
         );
-
-        // Write ftl-results.json back to S3
-        const ftlResultsJson = JSON.stringify({ testMatrixId, ...ftlResult }, null, 2);
+      } catch (err) {
+        console.error(`[FTL] Error starting FTL for run ${msg.runId}:`, err);
+        const errorResult = JSON.stringify({
+          state: "ERROR",
+          passed: false,
+          details: `Lambda FTL start error: ${err instanceof Error ? err.message : String(err)}`,
+        }, null, 2);
         await s3.send(
           new PutObjectCommand({
             Bucket: S3_BUCKET,
             Key: `runs/${msg.runId}/ftl-results.json`,
-            Body: ftlResultsJson,
+            Body: errorResult,
             ContentType: "application/json",
           }),
-        );
-
-        // Download FTL artifacts from GCS and mirror to S3
-        try {
-          const gcsPrefix = `results/${msg.runId}/`;
-          const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
-          // Filter to useful artifacts (logcat, XML results, instrumentation output) — skip large binaries
-          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml)$/;
-          const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
-          console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
-
-          for (const objName of artifacts) {
-            try {
-              const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
-              // Strip the results/{runId}/ prefix, keep device path + filename
-              const relPath = objName.replace(gcsPrefix, "");
-              await s3.send(new PutObjectCommand({
-                Bucket: S3_BUCKET,
-                Key: `runs/${msg.runId}/ftl-artifacts/${relPath}`,
-                Body: buf,
-              }));
-              console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
-            } catch (dlErr) {
-              console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
-            }
-          }
-        } catch (artifactErr) {
-          console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);
-        }
-
-        // Final Telegram notification with pass/fail
-        const ftlStatus = ftlResult.passed ? "passed" : "failed";
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab ${ftlStatus}: ${ftlResult.details}`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? "",
-        });
-
-        // Update DynamoDB with final FTL status
+        ).catch(() => {});
         await dynamo.send(
           new UpdateItemCommand({
             TableName: TABLE_NAME,
@@ -504,41 +559,60 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
             UpdateExpression: "SET #st = :st, finishedAt = :fa",
             ExpressionAttributeNames: { "#st": "status" },
             ExpressionAttributeValues: {
-              ":st": { S: ftlStatus },
+              ":st": { S: "ftl-error" },
               ":fa": { S: new Date().toISOString() },
             },
           }),
-        );
-      } catch (err) {
-        console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
-        await dynamo.send(
-          new UpdateItemCommand({
-            TableName: TABLE_NAME,
-            Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "ftl-error" } },
-          }),
         ).catch(() => {});
       }
-      continue; // Do not fall through to normal result processing
+      continue;
+    }
+
+    const updateExprParts = [
+      "#st = :st",
+      "finishedAt = :fa",
+      "durationSeconds = :ds",
+      "s3Prefix = :sp",
+    ];
+    const updateExprValues: Record<string, { S: string }> = {
+      ":st": { S: msg.status },
+      ":fa": { S: msg.finishedAt },
+      ":ds": { S: String(msg.durationSeconds) },
+      ":sp": { S: msg.s3Prefix },
+    };
+    if (msg.aiTestsBranch) {
+      updateExprParts.push("aiTestsBranch = :atb");
+      updateExprValues[":atb"] = { S: msg.aiTestsBranch };
+    }
+    if (msg.aiTestsMrUrl) {
+      updateExprParts.push("aiTestsMrUrl = :atm");
+      updateExprValues[":atm"] = { S: msg.aiTestsMrUrl };
     }
 
     await dynamo.send(
       new UpdateItemCommand({
         TableName: TABLE_NAME,
         Key: { runId: { S: msg.runId } },
-        UpdateExpression:
-          "SET #st = :st, finishedAt = :fa, durationSeconds = :ds, s3Prefix = :sp",
+        UpdateExpression: "SET " + updateExprParts.join(", "),
         ExpressionAttributeNames: { "#st": "status" },
-        ExpressionAttributeValues: {
-          ":st": { S: msg.status },
-          ":fa": { S: msg.finishedAt },
-          ":ds": { S: String(msg.durationSeconds) },
-          ":sp": { S: msg.s3Prefix },
-        },
+        ExpressionAttributeValues: updateExprValues,
       }),
     );
+
+    // Store HEAD commit per branch for incremental AI diffs on next run
+    if (msg.headCommit) {
+      await dynamo.send(
+        new PutItemCommand({
+          TableName: TABLE_NAME,
+          Item: {
+            runId: { S: `lastCommit#${msg.branch}` },
+            headCommit: { S: msg.headCommit },
+            updatedAt: { S: new Date().toISOString() },
+            lastRunId: { S: msg.runId },
+          },
+        }),
+      );
+    }
 
     await Promise.allSettled([
       sendTelegramNotification({
@@ -548,6 +622,8 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
         status: msg.status,
         durationSeconds: msg.durationSeconds,
         s3Prefix: msg.s3Prefix,
+        aiTestsBranch: msg.aiTestsBranch,
+        aiTestsMrUrl: msg.aiTestsMrUrl,
       }),
       sendGitLabComment({
         runId: msg.runId,
@@ -568,6 +644,10 @@ export async function resultsHandler(event: SQSEvent): Promise<void> {
 const TIMEOUT_MINUTES = 90;
 
 export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
+  // --- Phase 1: Poll FTL status for runs in "testing" with a testMatrixId ---
+  await pollFtlRuns();
+
+  // --- Phase 2: Time out stale runs ---
   const cutoff = new Date(
     Date.now() - TIMEOUT_MINUTES * 60 * 1000,
   ).toISOString();
@@ -575,10 +655,12 @@ export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
   const scan = await dynamo.send(
     new ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching AND startedAt < :cutoff",
+      FilterExpression: "#st IN (:launching, :running, :testing) AND startedAt < :cutoff",
       ExpressionAttributeNames: { "#st": "status" },
       ExpressionAttributeValues: {
         ":launching": { S: "launching" },
+        ":running": { S: "running" },
+        ":testing": { S: "testing" },
         ":cutoff": { S: cutoff },
       },
     }),
@@ -619,6 +701,173 @@ export async function timeoutHandler(_event: ScheduledEvent): Promise<void> {
   await sendTimeoutAlert({ runIds, instanceIds });
 
   console.log(`Timed out ${staleItems.length} stale run(s)`);
+}
+
+// ---------------------------------------------------------------------------
+// FTL Poller — checks "testing" runs with a testMatrixId (called every 5 min)
+// ---------------------------------------------------------------------------
+
+async function pollFtlRuns(): Promise<void> {
+  const scan = await dynamo.send(
+    new ScanCommand({
+      TableName: TABLE_NAME,
+      FilterExpression: "#st = :testing AND attribute_exists(testMatrixId)",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: { ":testing": { S: "testing" } },
+    }),
+  );
+
+  for (const item of scan.Items ?? []) {
+    const runId = item.runId?.S;
+    const testMatrixId = item.testMatrixId?.S;
+    if (!runId || !testMatrixId) continue;
+
+    try {
+      const matrix = await getTestMatrix(GCP_SA_KEY_JSON, GCP_PROJECT_ID, testMatrixId);
+      const state = matrix.state;
+      console.log(`[FTL-POLL] Run ${runId} matrix ${testMatrixId}: ${state}`);
+
+      // Still running — wait for next invocation
+      if (state !== "FINISHED" && state !== "ERROR" && state !== "INVALID" && state !== "UNSUPPORTED_ENVIRONMENT") {
+        continue;
+      }
+
+      // --- FTL finished — collect results ---
+      const passed = matrix.outcomeSummary === "SUCCESS";
+      const details = matrix.testExecutions
+        ?.map((e: any) => {
+          const msgs = e.testDetails?.progressMessages || [];
+          const lastMsg = msgs[msgs.length - 1] || "";
+          return `${e.state}/${e.outcome?.summary || matrix.outcomeSummary || "unknown"}: ${e.testDetails?.errorMessage || lastMsg || "ok"}`;
+        })
+        .join("; ") ?? state;
+
+      console.log(`[FTL-POLL] Run ${runId} finished: passed=${passed} details=${details}`);
+
+      // Write ftl-results.json to S3 (unblocks EC2 poll loop)
+      const ftlResultsJson = JSON.stringify({ testMatrixId, state, passed, details }, null, 2);
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: S3_BUCKET,
+          Key: `runs/${runId}/ftl-results.json`,
+          Body: ftlResultsJson,
+          ContentType: "application/json",
+        }),
+      );
+
+      // Download FTL artifacts from GCS and mirror to S3
+      const branch = item.ftlBranch?.S ?? "";
+      const testSuite = item.ftlTestSuite?.S ?? "default";
+      const headCommit = item.ftlHeadCommit?.S ?? "";
+      try {
+        const gcsPrefix = `results/${runId}/`;
+        const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
+        const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
+        const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
+        console.log(`[FTL-POLL] Downloading ${artifacts.length} artifacts from GCS`);
+
+        // Prioritize video download (it's the largest and most valuable artifact)
+        const videoArtifacts = artifacts.filter((n) => n.endsWith("video.mp4"));
+        const otherArtifacts = artifacts.filter((n) => !n.endsWith("video.mp4"));
+        const sortedArtifacts = [...videoArtifacts, ...otherArtifacts];
+
+        let videoBuffer: Buffer | null = null;
+        let videoS3Key: string | null = null;
+        for (const objName of sortedArtifacts) {
+          try {
+            console.log(`[FTL-POLL] Downloading ${objName.replace(gcsPrefix, "")}...`);
+            const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
+            console.log(`[FTL-POLL] Downloaded ${objName.replace(gcsPrefix, "")} (${(buf.length / 1024 / 1024).toFixed(1)}MB)`);
+            const relPath = objName.replace(gcsPrefix, "");
+            const s3Key = `runs/${runId}/ftl-artifacts/${relPath}`;
+            await s3.send(new PutObjectCommand({
+              Bucket: S3_BUCKET,
+              Key: s3Key,
+              Body: buf,
+            }));
+            if (objName.endsWith("video.mp4")) {
+              videoBuffer = buf;
+              videoS3Key = s3Key;
+            }
+          } catch (dlErr) {
+            console.warn(`[FTL-POLL] Failed to download artifact ${objName}:`, dlErr);
+          }
+        }
+
+        if (videoBuffer && videoS3Key) {
+          const emoji = passed ? "✅" : "❌";
+          const caption = [
+            `${emoji} *FTL Test Recording*`,
+            `*Branch:* ${branch} | *Suite:* ${testSuite}`,
+            `*Run ID:* \`${runId}\``,
+          ].join("\n");
+
+          const MAX_TELEGRAM_SIZE = 49 * 1024 * 1024; // 49MB (Telegram limit is 50MB)
+          if (videoBuffer.length <= MAX_TELEGRAM_SIZE) {
+            await sendTelegramVideo(videoBuffer, caption);
+          } else {
+            console.log(`[FTL-POLL] Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(1)}MB), sending presigned URL`);
+            const videoUrl = await getSignedUrl(
+              s3,
+              new GetObjectCommand({ Bucket: S3_BUCKET, Key: videoS3Key }),
+              { expiresIn: 7 * 24 * 3600 },
+            );
+            const text = [
+              caption,
+              "",
+              `📎 Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(0)}MB)`,
+              `[Download Recording](${videoUrl})`,
+            ].join("\n");
+            await sendTelegramMessage(text);
+          }
+        }
+      } catch (artifactErr) {
+        console.warn("[FTL-POLL] Failed to download FTL artifacts (non-fatal):", artifactErr);
+      }
+
+      // Telegram notification
+      const ftlStatus = passed ? "passed" : "failed";
+      await sendTelegramNotification({
+        runId,
+        branch,
+        testSuite,
+        status: `Firebase Test Lab ${ftlStatus}: ${details}`,
+        durationSeconds: 0,
+        s3Prefix: item.ftlS3Prefix?.S ?? "",
+      });
+
+      // Update DynamoDB
+      await dynamo.send(
+        new UpdateItemCommand({
+          TableName: TABLE_NAME,
+          Key: { runId: { S: runId } },
+          UpdateExpression: "SET #st = :st, finishedAt = :fa",
+          ExpressionAttributeNames: { "#st": "status" },
+          ExpressionAttributeValues: {
+            ":st": { S: ftlStatus },
+            ":fa": { S: new Date().toISOString() },
+          },
+        }),
+      );
+
+      // Store HEAD commit for incremental AI diffs
+      if (headCommit) {
+        await dynamo.send(
+          new PutItemCommand({
+            TableName: TABLE_NAME,
+            Item: {
+              runId: { S: `lastCommit#${branch}` },
+              headCommit: { S: headCommit },
+              updatedAt: { S: new Date().toISOString() },
+              lastRunId: { S: runId },
+            },
+          }),
+        );
+      }
+    } catch (err) {
+      console.error(`[FTL-POLL] Error checking run ${runId}:`, err);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

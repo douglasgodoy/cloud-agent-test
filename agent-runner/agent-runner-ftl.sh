@@ -9,7 +9,7 @@ set -Eeuo pipefail
 
 RUN_ID=${RUN_ID:-$(date +%s)}
 REPO_URL=${REPO_URL:?REPO_URL is required}
-REPO_BRANCH=${REPO_BRANCH:-develop}
+REPO_BRANCH=${REPO_BRANCH:-homolog}
 TEST_SUITE=${TEST_SUITE:-all}
 S3_BUCKET=${S3_BUCKET:?S3_BUCKET is required}
 RESULT_QUEUE_URL=${RESULT_QUEUE_URL:-}
@@ -21,6 +21,8 @@ AI_PROVIDER=${AI_PROVIDER:-claude}
 AI_MODEL=${AI_MODEL:-claude-sonnet-4-6}
 AI_API_KEY=${AI_API_KEY:-}
 MAIN_BRANCH=${MAIN_BRANCH:-main}
+PROJECT_SUBDIR=${PROJECT_SUBDIR:-}
+LAST_AI_COMMIT=${LAST_AI_COMMIT:-}
 
 AI_ANALYZER=${AI_ANALYZER:-/usr/local/bin/ai-analyzer.js}
 SELECTED_SUITES=""
@@ -28,6 +30,12 @@ SELECTED_SUITES=""
 # Directory layout (ARTIFACTS_DIR must be defined before AI paths)
 RUN_DIR="${WORK_ROOT}/${RUN_ID}"
 REPO_DIR="${RUN_DIR}/repo"
+# FLUTTER_DIR is the root of the Flutter project (may be a subdirectory in monorepos)
+if [ -n "$PROJECT_SUBDIR" ]; then
+  FLUTTER_DIR="${REPO_DIR}/${PROJECT_SUBDIR}"
+else
+  FLUTTER_DIR="${REPO_DIR}"
+fi
 ARTIFACTS_DIR="${RUN_DIR}/artifacts"
 LOGS_DIR="${ARTIFACTS_DIR}/logs"
 METADATA_FILE="${ARTIFACTS_DIR}/metadata.json"
@@ -71,6 +79,7 @@ trap 's3_upload_log' EXIT
 echo "=== agent-runner-ftl.sh started $(date -u) ==="
 echo "RUN_ID=${RUN_ID} BRANCH=${REPO_BRANCH} SUITE=${TEST_SUITE}"
 echo "WORK_ROOT=${WORK_ROOT} ARTIFACTS_DIR=${ARTIFACTS_DIR}"
+echo "PROJECT_SUBDIR=${PROJECT_SUBDIR:-<root>} FLUTTER_DIR=${FLUTTER_DIR}"
 s3_upload_log
 
 # ---------------------------------------------------------------------------
@@ -211,14 +220,10 @@ instance_metadata() {
 
 clone_repo() {
   rm -rf "$REPO_DIR"
-  # Fetch enough history so collect_context can diff against MAIN_BRANCH.
-  # --depth 1 leaves no comparison base → AI context sees 0 changed files.
-  git clone --branch "$REPO_BRANCH" --depth 100 "$REPO_URL" "$REPO_DIR"
-
-  # Fetch the main branch tip so git diff $MAIN_BRANCH..HEAD works inside
-  # a shallow clone. Without this, ai-analyzer collect-context has nothing
-  # to compare against and produces empty change lists.
-  (cd "$REPO_DIR" && git fetch origin "$MAIN_BRANCH" --depth 100 2>/dev/null || true)
+  # --no-single-branch fetches all branch tips so git can find the merge-base
+  # between REPO_BRANCH and MAIN_BRANCH. Without it, shallow clones create
+  # disconnected histories and `git diff origin/main...HEAD` returns nothing.
+  git clone --branch "$REPO_BRANCH" --depth 100 --no-single-branch "$REPO_URL" "$REPO_DIR"
 
   # .cloud-agent.yml commands may reference the repo by name (e.g. "cd confianca-app").
   # Extract repo name from URL and create a symlink so those commands work.
@@ -238,7 +243,8 @@ SETUP_CMD=""
 TEST_CMD=""
 
 read_config() {
-  CONFIG_FILE="${REPO_DIR}/.cloud-agent.yml"
+  # In monorepos, .cloud-agent.yml lives in the Flutter project subdir
+  CONFIG_FILE="${FLUTTER_DIR}/.cloud-agent.yml"
 
   if [ ! -f "$CONFIG_FILE" ]; then
     echo "ERROR: .cloud-agent.yml not found in repo root"
@@ -246,6 +252,9 @@ read_config() {
   fi
 
   SETUP_CMD=$(yq -r '.setup // ""' "$CONFIG_FILE")
+
+  # Strip legacy "cd <dir> && " prefix — run_setup already runs from $FLUTTER_DIR
+  SETUP_CMD=$(echo "$SETUP_CMD" | sed 's/^cd [^ ]* *&& *//')
 
   # Try suite-specific command first, fall back to generic .test
   TEST_CMD=$(yq -r ".suites.\"${TEST_SUITE}\" // .test // \"\"" "$CONFIG_FILE")
@@ -265,47 +274,28 @@ collect_context() {
     echo "[AI] ai-analyzer.js not found at ${AI_ANALYZER} -- skipping AI phases"
     return
   fi
-  notify_telegram "🔍 *Collecting change context*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
-
-  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" \
+  AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" LAST_AI_COMMIT="$LAST_AI_COMMIT" \
     node "$AI_ANALYZER" collect-context \
     --repo-dir "$REPO_DIR" \
     --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
-
-  if [ -f "$CONTEXT_FILE" ]; then
-    local n
-    n=$(jq -r '.git.changedFiles | length' "$CONTEXT_FILE" 2>/dev/null || echo "?")
-    notify_telegram "✅ *Context collected* (${n} changed files)
-*Run ID:* \`${RUN_ID}\`"
-  fi
 }
 
 ai_select_suites() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "🧠 *AI selecting test suites*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" select-suites \
     --context "$CONTEXT_FILE" \
-    --config "${REPO_DIR}/.cloud-agent.yml" \
+    --config "${FLUTTER_DIR}/.cloud-agent.yml" \
     --output "$SELECTED_SUITES_FILE" 2>&1 | tee -a "$LOG_FILE" || true
 
   if [ -f "$SELECTED_SUITES_FILE" ]; then
     SELECTED_SUITES=$(jq -r '.selectedSuites | join(",")' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    local reason
-    reason=$(jq -r '.reasoning' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    notify_telegram "✅ *Suites selected:* \`${SELECTED_SUITES:-all}\`
-_${reason}_
-*Run ID:* \`${RUN_ID}\`"
   fi
 }
 
 ai_generate_tests() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "✍️ *AI generating Dart integration test*
-*Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" generate-tests \
@@ -314,18 +304,107 @@ ai_generate_tests() {
     --output "$GENERATED_TEST_FILE" 2>&1 | tee -a "$LOG_FILE" || true
 
   if [ -f "$GENERATED_TEST_FILE" ]; then
-    local dest="${REPO_DIR}/integration_test/ai_generated/"
+    local dest="${FLUTTER_DIR}/integration_test/ai_generated/"
     mkdir -p "$dest"
     cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
-    notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
-*Run ID:* \`${RUN_ID}\`"
+
+    # Inject import into app_test.dart so AI-generated tests are included in the APK
+    local app_test="${FLUTTER_DIR}/integration_test/app_test.dart"
+    if [ -f "$app_test" ]; then
+      local import_line="import 'ai_generated/ai_generated_test.dart' as ai_generated;"
+      if ! grep -qF 'ai_generated/ai_generated_test.dart' "$app_test"; then
+        echo "[AI] Injecting AI-generated test import into app_test.dart"
+        # Add import at the top (after existing imports)
+        sed -i "/^import /a\\$import_line" "$app_test"
+        # Add call in main() body — find the last test group/call and append after it
+        # We look for the closing of main() and insert before it
+        if grep -qF 'ai_generated.main()' "$app_test"; then
+          echo "[AI] ai_generated.main() call already exists"
+        else
+          # Insert ai_generated.main() before the last closing brace of the file
+          sed -i '$ s/}/  ai_generated.main();\n}/' "$app_test"
+          echo "[AI] Injected ai_generated.main() call into app_test.dart"
+        fi
+      else
+        echo "[AI] app_test.dart already imports AI-generated tests"
+      fi
+    else
+      echo "[AI] WARNING: app_test.dart not found at ${app_test} — AI tests won't run in FTL"
+    fi
   fi
+}
+
+commit_generated_tests() {
+  if [ -z "${GIT_PUSH_TOKEN:-}" ]; then
+    echo "[AI] GIT_PUSH_TOKEN not set -- skipping commit and MR creation"
+    return 0
+  fi
+
+  local generated_dart="${FLUTTER_DIR}/integration_test/ai_generated/ai_generated_test.dart"
+  if [ ! -f "$generated_dart" ]; then
+    echo "[AI] No generated tests found -- skipping commit and MR creation"
+    return 0
+  fi
+
+  local branch_name="ai-tests/${RUN_ID}"
+  local gitlab_host
+  gitlab_host=$(echo "$REPO_URL" | sed -n 's|https://[^@]*@\([^/]*\)/.*|\1|p')
+  local project_path="confianca%2Fconfianca-app"
+  local push_url
+  push_url=$(echo "$REPO_URL" | sed "s|https://[^@]*@|https://cloud-agent-push:${GIT_PUSH_TOKEN}@|")
+
+  (
+    cd "$REPO_DIR"
+    git config user.email "cloud-agent@confianca.app"
+    git config user.name "Cloud Agent"
+    git checkout -b "$branch_name"
+    git add ${PROJECT_SUBDIR:+${PROJECT_SUBDIR}/}integration_test/ai_generated/
+    git commit -m "test(ai): generated tests for ${REPO_BRANCH} [run ${RUN_ID:0:8}]"
+    git push "$push_url" "$branch_name"
+  ) 2>&1 | tee -a "$LOG_FILE" || {
+    echo "[AI] Failed to commit/push generated tests -- continuing"
+    cd "$RUN_DIR"
+    return 0
+  }
+
+  echo "[AI] Pushed branch ${branch_name} to ${gitlab_host}"
+  mkdir -p "${AI_DIR}"
+  echo "$branch_name" > "${AI_DIR}/pushed-branch.txt"
+
+  local mr_title="test(ai): generated tests for ${REPO_BRANCH} [run ${RUN_ID:0:8}]"
+  local mr_response
+  mr_response=$(curl -fsSL -X POST \
+    "https://${gitlab_host}/api/v4/projects/${project_path}/merge_requests" \
+    -H "PRIVATE-TOKEN: ${GIT_PUSH_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -n \
+      --arg source_branch "$branch_name" \
+      --arg target_branch "homolog" \
+      --arg title "$mr_title" \
+      --argjson remove_source_branch true \
+      --arg labels "ai-generated" \
+      '{source_branch: $source_branch, target_branch: $target_branch, title: $title, remove_source_branch: $remove_source_branch, labels: $labels}')" \
+    2>&1) || {
+    echo "[AI] Failed to create GitLab MR -- continuing"
+    cd "$RUN_DIR"
+    return 0
+  }
+
+  local mr_url
+  mr_url=$(echo "$mr_response" | jq -r '.web_url // ""' 2>/dev/null || echo "")
+  if [ -n "$mr_url" ]; then
+    echo "$mr_url" > "${AI_DIR}/mr-url.txt"
+    echo "[AI] MR created: ${mr_url}"
+  else
+    echo "[AI] MR creation response did not contain web_url"
+  fi
+
+  cd "$RUN_DIR"
+  return 0
 }
 
 ai_generate_report() {
   if [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "📊 *AI analyzing test results*
-*Run ID:* \`${RUN_ID}\`"
 
   # Use ftl-results.json as the results source instead of test.log
   local results_source="${FTL_RESULTS_FILE}"
@@ -359,8 +438,8 @@ run_setup() {
   fi
 
   echo "=== Running setup ==="
-  # Run from RUN_DIR so "cd <repo-name>" in config works via symlink
-  (cd "$RUN_DIR" && bash -c "$SETUP_CMD") 2>&1 | tee "${LOGS_DIR}/setup.log"
+  # Run from FLUTTER_DIR — already the Flutter project root
+  (cd "$FLUTTER_DIR" && bash -c "$SETUP_CMD") 2>&1 | tee "${LOGS_DIR}/setup.log"
   local rc=${PIPESTATUS[0]}
   if [ "$rc" -ne 0 ]; then
     echo "Setup failed with exit code $rc"
@@ -374,43 +453,47 @@ run_setup() {
 
 build_apks() {
   echo "[STEP] Building APKs for Firebase Test Lab..."
-  notify_telegram "🔨 *Building APKs*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
-  # Resolve integration test target file
+  # FTL always uses the consolidated entry point (app_test.dart) which registers
+  # ALL integration tests. AI suite selection is used for metadata/reporting only,
+  # NOT for changing the --target. Changing --target causes FTL to only embed a
+  # single flow file, and if that flow's tests are all skipped (e.g. missing
+  # credentials), FTL reports 0 test cases and FAILURE.
   local integration_test_file="integration_test/app_test.dart"
-  if [ -n "$SELECTED_SUITES" ]; then
-    # Use the first selected suite's test file as target
-    local suite
-    suite=$(echo "$SELECTED_SUITES" | cut -d, -f1)
-    local suite_cmd
-    suite_cmd=$(yq -r ".suites.\"${suite}\" // \"\"" "$CONFIG_FILE")
-    if [ -n "$suite_cmd" ]; then
-      local test_file
-      test_file=$(echo "$suite_cmd" | grep -oP 'integration_test/\S+\.dart' || echo "")
-      if [ -n "$test_file" ]; then
-        integration_test_file="$test_file"
-      fi
-    fi
-  fi
 
   echo "[BUILD] Target integration test file: ${integration_test_file}"
 
   # pub get first
-  (cd "$REPO_DIR" && fvm flutter pub get) 2>&1 | tee "${LOGS_DIR}/pub-get.log"
+  (cd "$FLUTTER_DIR" && fvm flutter pub get) 2>&1 | tee "${LOGS_DIR}/pub-get.log"
 
   # Build app APK with integration test target embedded via flutter build.
   # This is critical: flutter build apk --target=<test> embeds the Dart test code
   # as the entry point. Using gradlew -Ptarget alone does NOT work reliably.
   echo "[BUILD] Building app APK with integration test target..."
-  (cd "$REPO_DIR" && fvm flutter build apk --debug --flavor dev \
-    --target="${integration_test_file}") \
+
+  # Pass test credentials via --dart-define if available (compile-time constants
+  # for String.fromEnvironment). Without these, testCredentials.isConfigured is
+  # false and most tests are skipped.
+  local dart_defines=""
+  if [ -n "${E2E_TEST_CPF:-}" ]; then
+    dart_defines="--dart-define=E2E_TEST_CPF=${E2E_TEST_CPF}"
+    dart_defines="${dart_defines} --dart-define=E2E_TEST_PASSWORD=${E2E_TEST_PASSWORD:-}"
+    [ -n "${E2E_TEST_DOB:-}" ] && dart_defines="${dart_defines} --dart-define=E2E_TEST_DOB=${E2E_TEST_DOB}"
+    [ -n "${E2E_TEST_PHONE:-}" ] && dart_defines="${dart_defines} --dart-define=E2E_TEST_PHONE=${E2E_TEST_PHONE}"
+    echo "[BUILD] Test credentials configured via --dart-define (CPF=***${E2E_TEST_CPF: -4})"
+  else
+    echo "[BUILD] WARNING: E2E_TEST_CPF not set — most tests will be skipped (only smoke test runs)"
+  fi
+
+  # shellcheck disable=SC2086
+  (cd "$FLUTTER_DIR" && fvm flutter build apk --debug --flavor dev \
+    --target="${integration_test_file}" $dart_defines) \
     2>&1 | tee "${LOGS_DIR}/flutter-build.log"
 
   # Build test APK (thin instrumentation runner with MainActivityTest.java)
-  if [ -f "$REPO_DIR/android/gradlew" ]; then
+  if [ -f "$FLUTTER_DIR/android/gradlew" ]; then
     echo "[BUILD] Building test APK via gradlew..."
-    (cd "$REPO_DIR/android" && ./gradlew app:assembleDevDebugAndroidTest \
+    (cd "$FLUTTER_DIR/android" && ./gradlew app:assembleDevDebugAndroidTest \
       --no-daemon) \
       2>&1 | tee "${LOGS_DIR}/build-test.log"
   else
@@ -419,10 +502,10 @@ build_apks() {
   fi
 
   # Find APKs — prefer dev flavor, fall back to any flavor
-  APP_APK=$(find "$REPO_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
-  [ -z "$APP_APK" ] && APP_APK=$(find "$REPO_DIR/build/app/outputs/apk" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
-  TEST_APK=$(find "$REPO_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*androidTest*.apk" -type f | head -1)
-  [ -z "$TEST_APK" ] && TEST_APK=$(find "$REPO_DIR/build/app/outputs/apk" -name "*androidTest*.apk" -type f | head -1)
+  APP_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
+  [ -z "$APP_APK" ] && APP_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -name "*.apk" ! -name "*androidTest*" -type f | head -1)
+  TEST_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -path "*/dev/*" -name "*androidTest*.apk" -type f | head -1)
+  [ -z "$TEST_APK" ] && TEST_APK=$(find "$FLUTTER_DIR/build/app/outputs/apk" -name "*androidTest*.apk" -type f | head -1)
 
   if [ ! -f "$APP_APK" ]; then
     echo "ERROR: App APK not found at ${APP_APK} — build failed"
@@ -435,8 +518,6 @@ build_apks() {
 
   echo "[BUILD] App APK: $(du -sh "$APP_APK" | cut -f1)"
   echo "[BUILD] Test APK: $(du -sh "$TEST_APK" | cut -f1)"
-  notify_telegram "✅ *APKs built successfully*
-*Run ID:* \`${RUN_ID}\`"
 }
 
 # These variables are populated by build_apks() and used by upload_apks() and send_ftl_trigger()
@@ -465,6 +546,11 @@ send_ftl_trigger() {
   fi
 
   echo "[STEP] Signaling Lambda to trigger Firebase Test Lab..."
+  local ai_tests_branch=""
+  local ai_tests_mr_url=""
+  [ -f "${ARTIFACTS_DIR}/ai/pushed-branch.txt" ] && ai_tests_branch=$(cat "${ARTIFACTS_DIR}/ai/pushed-branch.txt")
+  [ -f "${ARTIFACTS_DIR}/ai/mr-url.txt" ] && ai_tests_mr_url=$(cat "${ARTIFACTS_DIR}/ai/mr-url.txt")
+
   local ftl_request
   ftl_request=$(jq -n \
     --arg type "ftl-trigger" \
@@ -475,16 +561,15 @@ send_ftl_trigger() {
     --arg branch "$REPO_BRANCH" \
     --arg testSuite "$TEST_SUITE" \
     --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
-    '{type: $type, runId: $runId, appApkKey: $appApkKey, testApkKey: $testApkKey, selectedSuites: $selectedSuites, branch: $branch, testSuite: $testSuite, s3Prefix: $s3Prefix}')
+    --arg headCommit "${HEAD_COMMIT:-}" \
+    --arg aiTestsBranch "$ai_tests_branch" \
+    --arg aiTestsMrUrl "$ai_tests_mr_url" \
+    '{type: $type, runId: $runId, appApkKey: $appApkKey, testApkKey: $testApkKey, selectedSuites: $selectedSuites, branch: $branch, testSuite: $testSuite, s3Prefix: $s3Prefix, headCommit: $headCommit, aiTestsBranch: $aiTestsBranch, aiTestsMrUrl: $aiTestsMrUrl}')
 
   aws sqs send-message \
     --queue-url "$RESULT_QUEUE_URL" \
     --message-body "$ftl_request" \
     --region "$AWS_REGION" >/dev/null
-
-  notify_telegram "🚀 *Firebase Test Lab triggered*
-*Suites:* \`${SELECTED_SUITES:-all}\`
-*Run ID:* \`${RUN_ID}\`"
 }
 
 poll_ftl_results() {
@@ -509,9 +594,6 @@ poll_ftl_results() {
 
   if [ ! -f "$FTL_RESULTS_FILE" ]; then
     echo "ERROR: FTL results not received after ${ftl_timeout}s — timeout"
-    notify_telegram "❌ *Firebase Test Lab timeout*
-*Run ID:* \`${RUN_ID}\`
-Results not received after 30 minutes."
     exit 1
   fi
 
@@ -524,10 +606,6 @@ Results not received after 30 minutes."
 
   echo "[FTL] State: ${ftl_state} | Passed: ${ftl_passed}"
   echo "[FTL] Details: ${ftl_details}"
-  notify_telegram "$([ "$ftl_passed" = "true" ] && echo "✅" || echo "❌") *FTL tests ${ftl_passed:+passed}$([ "$ftl_passed" != "true" ] && echo "failed")*
-*State:* \`${ftl_state}\`
-*Details:* ${ftl_details}
-*Run ID:* \`${RUN_ID}\`"
 }
 
 download_ftl_artifacts() {
@@ -618,6 +696,11 @@ send_result() {
     status="completed"
   fi
 
+  local ai_tests_branch=""
+  local ai_tests_mr_url=""
+  [ -f "${ARTIFACTS_DIR}/ai/pushed-branch.txt" ] && ai_tests_branch=$(cat "${ARTIFACTS_DIR}/ai/pushed-branch.txt")
+  [ -f "${ARTIFACTS_DIR}/ai/mr-url.txt" ] && ai_tests_mr_url=$(cat "${ARTIFACTS_DIR}/ai/mr-url.txt")
+
   message_body=$(jq -n \
     --arg runId "$RUN_ID" \
     --arg branch "$REPO_BRANCH" \
@@ -627,8 +710,10 @@ send_result() {
     --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
     --arg selectedSuites "${SELECTED_SUITES:-all}" \
     --arg aiReport "s3://${S3_BUCKET}/${RUN_ID}/ai/report.md" \
+    --arg aiTestsBranch "$ai_tests_branch" \
+    --arg aiTestsMrUrl "$ai_tests_mr_url" \
     --argjson durationSeconds "$duration" \
-    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix, selectedSuites: $selectedSuites, aiReport: $aiReport}')
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix, selectedSuites: $selectedSuites, aiReport: $aiReport, aiTestsBranch: $aiTestsBranch, aiTestsMrUrl: $aiTestsMrUrl}')
 
   aws sqs send-message \
     --queue-url "$RESULT_QUEUE_URL" \
@@ -668,19 +753,6 @@ finalize() {
     status_emoji="❌ failed (exit code: ${exit_code})"
   fi
 
-  # c5.2xlarge = $0.34/hr (build-only, much cheaper than c5.metal)
-  local cost
-  cost=$(echo "scale=4; ${duration} * 0.34 / 3600" | bc)
-
-  notify_telegram "🏁 *Build + FTL run finished*
-*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
-*Status:* ${status_emoji}
-*Duration:* $((duration / 60))m $((duration % 60))s
-*Estimated build cost:* \$${cost}
-*Run ID:* \`${RUN_ID}\`
-
-⬆️ Uploading artifacts..."
-
   write_results "$exit_code"
   upload_artifacts
   send_result "$exit_code"
@@ -695,20 +767,16 @@ trap 'finalize "$?"' EXIT
 # Main
 # ---------------------------------------------------------------------------
 
-notify_telegram "📦 *Cloning repo (FTL build mode)*
-*Branch:* ${REPO_BRANCH}
-*Suite:* ${TEST_SUITE}
-*Run ID:* \`${RUN_ID}\`"
-
 echo "[STEP] clone_repo"
 clone_repo
-echo "[STEP] clone_repo done"
+HEAD_COMMIT=$(cd "$REPO_DIR" && git rev-parse HEAD)
+echo "[STEP] clone_repo done — HEAD=$HEAD_COMMIT"
 s3_upload_log
 
 # Download env config files (gitignored, needed at build time)
 echo "[STEP] download_env_configs"
 for env_file in .env.dev.json .env.hml.json .env.prod.json; do
-  if aws s3 cp "s3://${S3_BUCKET}/bootstrap/${env_file}" "${REPO_DIR}/${env_file}" --region "$AWS_REGION" 2>/dev/null; then
+  if aws s3 cp "s3://${S3_BUCKET}/bootstrap/${env_file}" "${FLUTTER_DIR}/${env_file}" --region "$AWS_REGION" 2>/dev/null; then
     echo "[ENV] Downloaded ${env_file}"
   else
     echo "[ENV] ${env_file} not found in S3 — skipping"
@@ -716,7 +784,7 @@ for env_file in .env.dev.json .env.hml.json .env.prod.json; do
 done
 # Download google-services.json per flavor (gitignored, needed for Firebase)
 for flavor in dev hml prod; do
-  local_dest="${REPO_DIR}/android/app/src/${flavor}/google-services.json"
+  local_dest="${FLUTTER_DIR}/android/app/src/${flavor}/google-services.json"
   mkdir -p "$(dirname "$local_dest")"
   if aws s3 cp "s3://${S3_BUCKET}/bootstrap/google-services-${flavor}.json" "$local_dest" --region "$AWS_REGION" 2>/dev/null; then
     echo "[ENV] Downloaded google-services.json for ${flavor}"
@@ -732,17 +800,31 @@ s3_upload_log
 # requesting newer versions (e.g. 1.5.2 vs 1.2.0) cause Gradle consistent-resolution
 # failures. Removing them lets integration_test's transitive deps satisfy everything.
 echo "[PATCH] Fixing androidTest dependency conflicts in build.gradle..."
-if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
-  sed -i '/androidTestImplementation.*androidx\.test:runner/d' "$REPO_DIR/android/app/build.gradle"
-  sed -i '/androidTestImplementation.*androidx\.test\.espresso:espresso-core/d' "$REPO_DIR/android/app/build.gradle"
+if [ -f "$FLUTTER_DIR/android/app/build.gradle" ]; then
+  sed -i '/androidTestImplementation.*androidx\.test:runner/d' "$FLUTTER_DIR/android/app/build.gradle"
+  sed -i '/androidTestImplementation.*androidx\.test\.espresso:espresso-core/d' "$FLUTTER_DIR/android/app/build.gradle"
   echo "[PATCH] Removed explicit androidTestImplementation deps (using integration_test transitive deps)"
 
   # Ensure integration_test project dep is present — this bundles FlutterTestRunner
   # into the test APK. Without it, the test APK has MainActivityTest but no runner,
   # so AndroidJUnitRunner finds 0 test classes.
-  if ! grep -q "androidTestImplementation project(':integration_test')" "$REPO_DIR/android/app/build.gradle"; then
-    sed -i '/dependencies\s*{/a\    androidTestImplementation project('"'"':integration_test'"'"')' "$REPO_DIR/android/app/build.gradle"
-    echo "[PATCH] Added androidTestImplementation project(':integration_test')"
+  if ! grep -q "androidTestImplementation project(':integration_test')" "$FLUTTER_DIR/android/app/build.gradle"; then
+    # Use line-number addressing (not pattern matching) for reliable injection.
+    # Find the LAST 'dependencies {' line (the app dependencies block).
+    dep_line_num=$(grep -n 'dependencies[[:space:]]*{' "$FLUTTER_DIR/android/app/build.gradle" | tail -1 | cut -d: -f1)
+    if [ -n "$dep_line_num" ]; then
+      sed -i "${dep_line_num}a\\    androidTestImplementation project(':integration_test')" "$FLUTTER_DIR/android/app/build.gradle"
+      echo "[PATCH] Added androidTestImplementation project(':integration_test') after line ${dep_line_num}"
+    else
+      echo "[PATCH] WARNING: Could not find 'dependencies {' block — adding at end of file"
+      echo "dependencies { androidTestImplementation project(':integration_test') }" >> "$FLUTTER_DIR/android/app/build.gradle"
+    fi
+    # Verify injection
+    if grep -q "androidTestImplementation project(':integration_test')" "$FLUTTER_DIR/android/app/build.gradle"; then
+      echo "[PATCH] Verified: androidTestImplementation project(':integration_test') is present"
+    else
+      echo "[PATCH] ERROR: injection failed — androidTestImplementation not found after patching"
+    fi
   else
     echo "[PATCH] androidTestImplementation project(':integration_test') already present"
   fi
@@ -752,12 +834,12 @@ fi
 # FlutterTestRunner bridges AndroidJUnitRunner → Flutter engine so the embedded Dart
 # integration test code actually executes. Without this class, FTL finds 0 test cases.
 echo "[PATCH] Ensuring MainActivityTest.java exists for FTL..."
-MAIN_ACTIVITY=$(find "$REPO_DIR/android/app/src/main" -name "MainActivity.*" -type f | head -1)
+MAIN_ACTIVITY=$(find "$FLUTTER_DIR/android/app/src/main" -name "MainActivity.*" -type f | head -1)
 if [ -n "$MAIN_ACTIVITY" ]; then
   # Extract Java/Kotlin package from the existing MainActivity source
   APP_PACKAGE=$(grep -oP '^\s*package\s+\K[\w.]+' "$MAIN_ACTIVITY" | head -1)
   echo "[PATCH] Detected app package: ${APP_PACKAGE}"
-  TEST_DIR="$REPO_DIR/android/app/src/androidTest/java/$(echo "$APP_PACKAGE" | tr '.' '/')"
+  TEST_DIR="$FLUTTER_DIR/android/app/src/androidTest/java/$(echo "$APP_PACKAGE" | tr '.' '/')"
   if [ ! -f "$TEST_DIR/MainActivityTest.java" ]; then
     mkdir -p "$TEST_DIR"
     cat > "$TEST_DIR/MainActivityTest.java" <<JAVAEOF
@@ -784,11 +866,11 @@ else
 fi
 
 # Ensure build.gradle has testInstrumentationRunner (needed for FTL)
-if [ -f "$REPO_DIR/android/app/build.gradle" ]; then
-  if ! grep -q 'testInstrumentationRunner' "$REPO_DIR/android/app/build.gradle"; then
+if [ -f "$FLUTTER_DIR/android/app/build.gradle" ]; then
+  if ! grep -q 'testInstrumentationRunner' "$FLUTTER_DIR/android/app/build.gradle"; then
     echo "[PATCH] Adding testInstrumentationRunner to build.gradle..."
     sed -i '/defaultConfig\s*{/a\        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"' \
-      "$REPO_DIR/android/app/build.gradle"
+      "$FLUTTER_DIR/android/app/build.gradle"
     echo "[PATCH] Added testInstrumentationRunner"
   else
     echo "[PATCH] testInstrumentationRunner already configured"
@@ -808,15 +890,11 @@ echo "[STEP] ai_select_suites"
 ai_select_suites
 echo "[STEP] ai_generate_tests"
 ai_generate_tests
+echo "[STEP] commit_generated_tests"
+commit_generated_tests
 s3_upload_log
 
 # Run any pre-build setup (e.g. flutter pub get, code generation)
-notify_telegram "⚙️ *Running setup*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`
-\`\`\`
-${SETUP_CMD:-no setup configured}
-\`\`\`"
-
 echo "[STEP] run_setup"
 run_setup
 echo "[STEP] run_setup done"

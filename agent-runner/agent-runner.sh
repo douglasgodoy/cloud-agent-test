@@ -159,9 +159,6 @@ start_emulator() {
 
   source /etc/profile.d/android-flutter.sh 2>/dev/null || true
 
-  notify_telegram "📱 *Starting Android emulator*
-*Run ID:* \`${RUN_ID}\`"
-
   export DISPLAY=:99
 
   "${ANDROID_SDK_ROOT}/emulator/emulator" \
@@ -178,14 +175,10 @@ start_emulator() {
     sleep 5
     elapsed=$((elapsed + 5))
     if [ "$elapsed" -ge "$BOOT_TIMEOUT" ]; then
-      notify_telegram "❌ *Emulator boot timeout after ${BOOT_TIMEOUT}s*
-*Run ID:* \`${RUN_ID}\`"
       return 1
     fi
   done
 
-  notify_telegram "📱 *Emulator ready* (booted in ${elapsed}s)
-*Run ID:* \`${RUN_ID}\`"
 }
 
 stop_emulator() {
@@ -202,26 +195,15 @@ collect_context() {
     echo "[AI] ai-analyzer.js not found at ${AI_ANALYZER} -- skipping AI phases"
     return
   fi
-  notify_telegram "🔍 *Collecting change context*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" MAIN_BRANCH="$MAIN_BRANCH" \
     node "$AI_ANALYZER" collect-context \
     --repo-dir "$REPO_DIR" \
     --output "$CONTEXT_FILE" 2>&1 | tee -a "$LOG_FILE" || true
-
-  if [ -f "$CONTEXT_FILE" ]; then
-    local n
-    n=$(jq -r '.git.changedFiles | length' "$CONTEXT_FILE" 2>/dev/null || echo "?")
-    notify_telegram "✅ *Context collected* (${n} changed files)
-*Run ID:* \`${RUN_ID}\`"
-  fi
 }
 
 ai_select_suites() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "🧠 *AI selecting test suites*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" select-suites \
@@ -231,18 +213,11 @@ ai_select_suites() {
 
   if [ -f "$SELECTED_SUITES_FILE" ]; then
     SELECTED_SUITES=$(jq -r '.selectedSuites | join(",")' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    local reason
-    reason=$(jq -r '.reasoning' "$SELECTED_SUITES_FILE" 2>/dev/null || echo "")
-    notify_telegram "✅ *Suites selected:* \`${SELECTED_SUITES:-all}\`
-_${reason}_
-*Run ID:* \`${RUN_ID}\`"
   fi
 }
 
 ai_generate_tests() {
   if [ ! -f "$CONTEXT_FILE" ] || [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "✍️ *AI generating Dart integration test*
-*Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" generate-tests \
@@ -254,9 +229,76 @@ ai_generate_tests() {
     local dest="${REPO_DIR}/integration_test/ai_generated/"
     mkdir -p "$dest"
     cp "$GENERATED_TEST_FILE" "${dest}ai_generated_test.dart"
-    notify_telegram "✅ *Test generated:* \`ai_generated_test.dart\`
-*Run ID:* \`${RUN_ID}\`"
   fi
+}
+
+commit_generated_tests() {
+  if [ -z "${GIT_PUSH_TOKEN:-}" ]; then
+    echo "[AI] GIT_PUSH_TOKEN not set -- skipping commit and MR creation"
+    return 0
+  fi
+
+  local generated_dart="${REPO_DIR}/integration_test/ai_generated/ai_generated_test.dart"
+  if [ ! -f "$generated_dart" ]; then
+    echo "[AI] No generated tests found -- skipping commit and MR creation"
+    return 0
+  fi
+
+  local branch_name="ai-tests/${RUN_ID}"
+  local gitlab_host
+  gitlab_host=$(echo "$REPO_URL" | sed -n 's|https://[^@]*@\([^/]*\)/.*|\1|p')
+  local project_path="confianca%2Fconfianca"
+  local push_url
+  push_url=$(echo "$REPO_URL" | sed "s|https://[^@]*@|https://cloud-agent-push:${GIT_PUSH_TOKEN}@|")
+
+  (
+    cd "$REPO_DIR"
+    git config user.email "cloud-agent@confianca.app"
+    git config user.name "Cloud Agent"
+    git checkout -b "$branch_name"
+    git add integration_test/ai_generated/
+    git commit -m "test(ai): generated tests for ${REPO_BRANCH} [run ${RUN_ID:0:8}]"
+    git push "$push_url" "$branch_name"
+  ) 2>&1 | tee -a "$LOG_FILE" || {
+    echo "[AI] Failed to commit/push generated tests -- continuing"
+    cd "$RUN_DIR"
+    return 0
+  }
+
+  echo "[AI] Pushed branch ${branch_name} to ${gitlab_host}"
+  mkdir -p "${AI_DIR}"
+  echo "$branch_name" > "${AI_DIR}/pushed-branch.txt"
+
+  local mr_title="test(ai): generated tests for ${REPO_BRANCH} [run ${RUN_ID:0:8}]"
+  local mr_response
+  mr_response=$(curl -fsSL -X POST \
+    "https://${gitlab_host}/api/v4/projects/${project_path}/merge_requests" \
+    -H "PRIVATE-TOKEN: ${GIT_PUSH_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$(jq -n \
+      --arg source_branch "$branch_name" \
+      --arg target_branch "develop" \
+      --arg title "$mr_title" \
+      --argjson remove_source_branch true \
+      --arg labels "ai-generated" \
+      '{source_branch: $source_branch, target_branch: $target_branch, title: $title, remove_source_branch: $remove_source_branch, labels: $labels}')" \
+    2>&1) || {
+    echo "[AI] Failed to create GitLab MR -- continuing"
+    cd "$RUN_DIR"
+    return 0
+  }
+
+  local mr_url
+  mr_url=$(echo "$mr_response" | jq -r '.web_url // ""' 2>/dev/null || echo "")
+  if [ -n "$mr_url" ]; then
+    echo "$mr_url" > "${AI_DIR}/mr-url.txt"
+    echo "[AI] MR created: ${mr_url}"
+  else
+    echo "[AI] MR creation response did not contain web_url"
+  fi
+
+  cd "$RUN_DIR"
+  return 0
 }
 
 run_selected_suites() {
@@ -266,8 +308,6 @@ run_selected_suites() {
       local suite_cmd
       suite_cmd=$(yq -r ".suites.\"${suite}\" // \"\"" "$CONFIG_FILE")
       if [ -n "$suite_cmd" ]; then
-        notify_telegram "🧪 *Running suite:* \`${suite}\`
-*Run ID:* \`${RUN_ID}\`"
         (cd "$REPO_DIR" && bash -c "$suite_cmd") 2>&1 | tee -a "${LOGS_DIR}/test.log"
       fi
     done
@@ -282,8 +322,6 @@ run_generated_tests() {
     echo "[AI] No generated test found -- skipping"
     return
   fi
-  notify_telegram "🤖 *Running AI-generated tests*
-*Run ID:* \`${RUN_ID}\`"
 
   local flavor
   flavor=$(yq -r '.ai.generate_tests.flavor // "dev"' "${REPO_DIR}/.cloud-agent.yml" 2>/dev/null || echo "dev")
@@ -297,8 +335,6 @@ run_generated_tests() {
 
 ai_generate_report() {
   if [ ! -f "$AI_ANALYZER" ]; then return; fi
-  notify_telegram "📊 *AI analyzing test results*
-*Run ID:* \`${RUN_ID}\`"
 
   AI_PROVIDER="$AI_PROVIDER" AI_MODEL="$AI_MODEL" AI_API_KEY="$AI_API_KEY" \
     node "$AI_ANALYZER" analyze-report \
@@ -415,6 +451,15 @@ send_result() {
     status="completed"
   fi
 
+  local ai_tests_branch=""
+  local ai_tests_mr_url=""
+  if [ -f "${AI_DIR}/pushed-branch.txt" ]; then
+    ai_tests_branch=$(cat "${AI_DIR}/pushed-branch.txt")
+  fi
+  if [ -f "${AI_DIR}/mr-url.txt" ]; then
+    ai_tests_mr_url=$(cat "${AI_DIR}/mr-url.txt")
+  fi
+
   message_body=$(jq -n \
     --arg runId "$RUN_ID" \
     --arg branch "$REPO_BRANCH" \
@@ -424,8 +469,10 @@ send_result() {
     --arg s3Prefix "s3://${S3_BUCKET}/${RUN_ID}/" \
     --arg selectedSuites "${SELECTED_SUITES:-all}" \
     --arg aiReport "s3://${S3_BUCKET}/${RUN_ID}/ai/report.md" \
+    --arg aiTestsBranch "$ai_tests_branch" \
+    --arg aiTestsMrUrl "$ai_tests_mr_url" \
     --argjson durationSeconds "$duration" \
-    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix, selectedSuites: $selectedSuites, aiReport: $aiReport}')
+    '{runId: $runId, branch: $branch, testSuite: $testSuite, status: $status, finishedAt: $finishedAt, durationSeconds: $durationSeconds, s3Prefix: $s3Prefix, selectedSuites: $selectedSuites, aiReport: $aiReport, aiTestsBranch: $aiTestsBranch, aiTestsMrUrl: $aiTestsMrUrl}')
 
   aws sqs send-message --queue-url "$RESULT_QUEUE_URL" --message-body "$message_body" --region "$AWS_REGION" >/dev/null
 }
@@ -458,19 +505,6 @@ finalize() {
     status_emoji="❌ failed (exit code: ${exit_code})"
   fi
 
-  # c5.xlarge = $0.17/hr
-  local cost
-  cost=$(echo "scale=4; ${duration} * 0.17 / 3600" | bc)
-
-  notify_telegram "🏁 *Tests finished*
-*Branch:* ${REPO_BRANCH} | *Suite:* ${TEST_SUITE}
-*Status:* ${status_emoji}
-*Duration:* $((duration / 60))m $((duration % 60))s
-*Estimated cost:* \$${cost}
-*Run ID:* \`${RUN_ID}\`
-
-⬆️ Uploading artifacts..."
-
   stop_recording
   write_results "$exit_code"
   upload_artifacts
@@ -484,11 +518,6 @@ trap 'finalize "$?"' EXIT
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-
-notify_telegram "📦 *Cloning repo*
-*Branch:* ${REPO_BRANCH}
-*Suite:* ${TEST_SUITE}
-*Run ID:* \`${RUN_ID}\`"
 
 clone_repo
 read_config
@@ -504,20 +533,11 @@ start_emulator
 # Start screen recording (mirrors emulator display)
 start_recording
 
-notify_telegram "⚙️ *Running setup*
-*Branch:* ${REPO_BRANCH} | *Run ID:* \`${RUN_ID}\`
-\`\`\`
-${SETUP_CMD:-no setup configured}
-\`\`\`"
-
 run_setup
-
-notify_telegram "🧪 *Running tests*
-*Branch:* ${REPO_BRANCH} | *Suites:* ${SELECTED_SUITES:-all}
-*Run ID:* \`${RUN_ID}\`"
 
 run_selected_suites
 run_generated_tests
+commit_generated_tests
 
 # AI Phase 2: report on results
 ai_generate_report

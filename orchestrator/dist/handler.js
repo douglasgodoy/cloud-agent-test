@@ -163,7 +163,7 @@ async function createTestMatrix(saKeyJson, projectId, opts) {
       androidInstrumentationTest: {
         appApk: { gcsPath: opts.appApkGcs },
         testApk: { gcsPath: opts.testApkGcs },
-        orchestratorOption: "DO_NOT_USE_ORCHESTRATOR"
+        orchestratorOption: "USE_ORCHESTRATOR"
       },
       testTimeout: opts.timeout || "1800s",
       disableVideoRecording: false
@@ -197,28 +197,6 @@ async function getTestMatrix(saKeyJson, projectId, testMatrixId) {
     { Authorization: `Bearer ${token}` }
   );
   return JSON.parse(resp);
-}
-async function waitForTestMatrix(saKeyJson, projectId, testMatrixId, onProgress) {
-  const MAX_POLLS = 60;
-  for (let i = 0; i < MAX_POLLS; i++) {
-    const matrix = await getTestMatrix(saKeyJson, projectId, testMatrixId);
-    const state = matrix.state;
-    if (onProgress)
-      onProgress(state);
-    if (state === "FINISHED" || state === "ERROR" || state === "INVALID" || state === "UNSUPPORTED_ENVIRONMENT") {
-      console.log(`[FTL] outcomeSummary: ${matrix.outcomeSummary}`);
-      console.log(`[FTL] testExecutions: ${JSON.stringify(matrix.testExecutions, null, 2)}`);
-      const passed = matrix.outcomeSummary === "SUCCESS";
-      const details = matrix.testExecutions.map((e) => {
-        const msgs = e.testDetails?.progressMessages || [];
-        const lastMsg = msgs[msgs.length - 1] || "";
-        return `${e.state}/${e.outcome?.summary || matrix.outcomeSummary || "unknown"}: ${e.testDetails?.errorMessage || lastMsg || "ok"}`;
-      }).join("; ");
-      return { state, passed, details };
-    }
-    await new Promise((r) => setTimeout(r, 3e4));
-  }
-  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 30 min" };
 }
 
 // handler.ts
@@ -354,7 +332,7 @@ async function sendTelegramNotification(result) {
   const duration = formatDuration(result.durationSeconds);
   const cost = estimateCost(result.durationSeconds);
   const url = artifactConsoleUrl(result.runId);
-  const text = [
+  let text = [
     `*Cloud Agent Report \u2014 ${result.testSuite} E2E*`,
     `*Branch:* ${result.branch} | *Duration:* ${duration} | *Status:* ${statusEmoji(result.status)}`,
     `*Suite:* ${result.testSuite} | *Run ID:* \`${result.runId}\``,
@@ -362,18 +340,69 @@ async function sendTelegramNotification(result) {
     "",
     `[View Artifacts](${url})`
   ].join("\n");
+  if (result.aiTestsMrUrl) {
+    text += `
+\u{1F9EA} AI Tests MR: ${result.aiTestsMrUrl}`;
+  } else if (result.aiTestsBranch) {
+    text += `
+\u{1F9EA} AI Tests: https://git.cubos.io/confianca/confianca-app/-/tree/${result.aiTestsBranch}`;
+  }
   await sendTelegramMessage(text);
 }
-async function sendConcurrencyWarning(params) {
-  const text = [
-    `\u26A0\uFE0F *Cost Warning \u2014 High Concurrency*`,
-    "",
-    `*${params.activeCount} instances* already running.`,
-    `Launching another for *${params.branch}* (${params.testSuite}).`,
-    "",
-    `\u{1F4B0} Estimated burn rate: ~$${(params.activeCount * COST_PER_HOUR).toFixed(2)}/hr`
-  ].join("\n");
-  await sendTelegramMessage(text);
+async function sendTelegramVideo(video, caption) {
+  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID)
+    return;
+  const boundary = `----FormBoundary${Date.now().toString(36)}`;
+  const parts = [];
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="chat_id"\r
+\r
+${TELEGRAM_CHAT_ID}\r
+`
+  ));
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="caption"\r
+\r
+${caption}\r
+`
+  ));
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="parse_mode"\r
+\r
+Markdown\r
+`
+  ));
+  parts.push(Buffer.from(
+    `--${boundary}\r
+Content-Disposition: form-data; name="video"; filename="test-recording.mp4"\r
+Content-Type: video/mp4\r
+\r
+`
+  ));
+  parts.push(video);
+  parts.push(Buffer.from(`\r
+--${boundary}--\r
+`));
+  const body = Buffer.concat(parts);
+  try {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVideo`,
+      {
+        method: "POST",
+        headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+        body
+      }
+    );
+    if (!resp.ok) {
+      const text = await resp.text();
+      console.error(`Telegram sendVideo failed: ${resp.status} ${text}`);
+    }
+  } catch (err) {
+    console.error("Telegram sendVideo error:", err);
+  }
 }
 async function sendTimeoutAlert(params) {
   const costPerInstance = estimateCost(30 * 60);
@@ -563,6 +592,12 @@ var TELEGRAM_CHAT_ID2 = process.env.TELEGRAM_CHAT_ID ?? "";
 var AI_PROVIDER_ENV = process.env.AI_PROVIDER ?? "claude";
 var AI_MODEL_ENV = process.env.AI_MODEL ?? "claude-sonnet-4-6";
 var AI_API_KEY_ENV = process.env.AI_API_KEY ?? "";
+var E2E_TEST_CPF = process.env.E2E_TEST_CPF ?? "";
+var E2E_TEST_PASSWORD = process.env.E2E_TEST_PASSWORD ?? "";
+var E2E_TEST_DOB = process.env.E2E_TEST_DOB ?? "";
+var E2E_TEST_PHONE = process.env.E2E_TEST_PHONE ?? "";
+var PROJECT_SUBDIR = process.env.PROJECT_SUBDIR ?? "";
+var GIT_PUSH_TOKEN = process.env.GIT_PUSH_TOKEN ?? "";
 var GCP_SA_KEY_JSON_RAW = process.env.GCP_SA_KEY_JSON || "";
 var GCP_SA_KEY_JSON = GCP_SA_KEY_JSON_RAW ? Buffer.from(GCP_SA_KEY_JSON_RAW, "base64").toString("utf-8") : "";
 var GCP_PROJECT_ID = process.env.GCP_PROJECT_ID || "";
@@ -600,6 +635,8 @@ function buildUserData(params) {
     "",
     "# Install agent-runner-ftl if not pre-baked",
     "if [ ! -f /usr/local/bin/agent-runner-ftl.sh ]; then",
+    "  echo 'Waiting for dpkg lock (unattended-upgrades)...'",
+    '  for i in $(seq 1 30); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; echo "  lock held, waiting ($i/30)..."; sleep 10; done',
     "  echo 'Installing dependencies...'",
     "  apt-get update -qq && apt-get install -y awscli git curl jq unzip nodejs",
     "  curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod +x /usr/local/bin/yq",
@@ -628,28 +665,79 @@ async function dispatchHandler(event) {
   if (!body.branch) {
     return jsonResponse2(400, { message: "branch is required" });
   }
-  const MAX_CONCURRENT = 3;
+  const MAX_CONCURRENT = 1;
+  const STALE_LAUNCHING_MINUTES = 15;
   const activeScan = await dynamo.send(
     new import_client_dynamodb.ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching",
+      FilterExpression: "#st IN (:launching, :running)",
       ExpressionAttributeNames: { "#st": "status" },
-      ExpressionAttributeValues: { ":launching": { S: "launching" } },
-      Select: "COUNT"
+      ExpressionAttributeValues: {
+        ":launching": { S: "launching" },
+        ":running": { S: "running" }
+      }
     })
   );
-  const activeCount = activeScan.Count ?? 0;
-  if (activeCount >= MAX_CONCURRENT) {
-    return jsonResponse2(429, {
-      message: `Too many active runs (${activeCount}/${MAX_CONCURRENT}). Wait for current runs to finish.`
-    });
+  const activeItems = activeScan.Items ?? [];
+  const staleCutoff = new Date(
+    Date.now() - STALE_LAUNCHING_MINUTES * 60 * 1e3
+  ).toISOString();
+  const staleRuns = activeItems.filter(
+    (item) => item.status?.S === "launching" && item.startedAt?.S && item.startedAt.S < staleCutoff
+  );
+  for (const item of staleRuns) {
+    const staleRunId = item.runId?.S;
+    const staleInstanceId = item.instanceId?.S;
+    if (!staleRunId)
+      continue;
+    if (staleInstanceId) {
+      try {
+        await ec2.send(
+          new import_client_ec2.TerminateInstancesCommand({ InstanceIds: [staleInstanceId] })
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate stale instance ${staleInstanceId}:`, e);
+      }
+    }
+    await dynamo.send(
+      new import_client_dynamodb.UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: staleRunId } },
+        UpdateExpression: "SET #st = :timeout",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":timeout": { S: "timeout" } }
+      })
+    );
+    console.log(`Auto-terminated stale launching run ${staleRunId} (>${STALE_LAUNCHING_MINUTES}min)`);
   }
-  if (activeCount > 0) {
-    await sendConcurrencyWarning({
-      activeCount,
-      branch: body.branch,
-      testSuite: body.test_suite ?? "default"
-    });
+  const activeCount = activeItems.length - staleRuns.length;
+  const activeRuns = activeItems.filter(
+    (item) => !staleRuns.includes(item)
+  );
+  for (const item of activeRuns) {
+    const oldRunId = item.runId?.S;
+    const oldInstanceId = item.instanceId?.S;
+    if (!oldRunId)
+      continue;
+    if (oldInstanceId && oldInstanceId !== "") {
+      try {
+        await ec2.send(
+          new import_client_ec2.TerminateInstancesCommand({ InstanceIds: [oldInstanceId] })
+        );
+      } catch (e) {
+        console.warn(`Failed to terminate superseded instance ${oldInstanceId}:`, e);
+      }
+    }
+    await dynamo.send(
+      new import_client_dynamodb.UpdateItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: oldRunId } },
+        UpdateExpression: "SET #st = :superseded",
+        ExpressionAttributeNames: { "#st": "status" },
+        ExpressionAttributeValues: { ":superseded": { S: "superseded" } }
+      })
+    );
+    console.log(`Superseded active run ${oldRunId} (instance ${oldInstanceId ?? "none"}) for new run on ${body.branch}`);
   }
   const runId = v4_default();
   const startedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -663,10 +751,26 @@ async function dispatchHandler(event) {
         branch: { S: body.branch },
         testSuite: { S: testSuite },
         startedAt: { S: startedAt },
-        instanceId: { S: "" }
+        instanceId: { S: "" },
+        ttl: { N: String(Math.floor(Date.now() / 1e3) + 7 * 24 * 60 * 60) }
       }
     })
   );
+  let lastAiCommit = "";
+  try {
+    const sentinel = await dynamo.send(
+      new import_client_dynamodb.GetItemCommand({
+        TableName: TABLE_NAME,
+        Key: { runId: { S: `lastCommit#${body.branch}` } }
+      })
+    );
+    lastAiCommit = sentinel.Item?.headCommit?.S ?? "";
+    if (lastAiCommit) {
+      console.log(`[AI] Last analyzed commit for ${body.branch}: ${lastAiCommit}`);
+    }
+  } catch (err) {
+    console.warn("[AI] Failed to look up last analyzed commit:", err);
+  }
   const repoUrl = body.repo_url || DEFAULT_REPO_URL;
   const userData = buildUserData({
     REPO_URL: repoUrl,
@@ -681,13 +785,19 @@ async function dispatchHandler(event) {
     AI_PROVIDER: body.ai_provider ?? AI_PROVIDER_ENV,
     AI_MODEL: body.ai_model ?? AI_MODEL_ENV,
     AI_API_KEY: AI_API_KEY_ENV,
-    MAIN_BRANCH: body.main_branch ?? "main"
+    MAIN_BRANCH: body.main_branch ?? "main",
+    LAST_AI_COMMIT: lastAiCommit,
+    E2E_TEST_CPF,
+    E2E_TEST_PASSWORD,
+    E2E_TEST_DOB,
+    E2E_TEST_PHONE,
+    PROJECT_SUBDIR,
+    GIT_PUSH_TOKEN
   });
   const runParams = {
     LaunchTemplate: { LaunchTemplateId: LAUNCH_TEMPLATE_ID },
     MinCount: 1,
     MaxCount: 1,
-    SubnetId: SUBNET_ID,
     UserData: userData
   };
   if (body.ami_id) {
@@ -776,15 +886,6 @@ async function resultsHandler(event) {
     }
     if (msg.type === "ftl-trigger") {
       try {
-        await dynamo.send(
-          new import_client_dynamodb.UpdateItemCommand({
-            TableName: TABLE_NAME,
-            Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "testing" } }
-          })
-        );
         const [appApkObj, testApkObj] = await Promise.all([
           s3.send(new import_client_s3.GetObjectCommand({ Bucket: S3_BUCKET2, Key: msg.appApkKey })),
           s3.send(new import_client_s3.GetObjectCommand({ Bucket: S3_BUCKET2, Key: msg.testApkKey }))
@@ -810,64 +911,42 @@ async function resultsHandler(event) {
           testApkGcs,
           deviceModel: "Pixel2.arm",
           apiLevel: "30",
-          timeout: "1800s",
+          timeout: "900s",
           resultsBucket: GCS_BUCKET,
           resultsDir: `results/${msg.runId}`
         });
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab started (matrix: ${testMatrixId})`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? ""
-        });
-        const ftlResult = await waitForTestMatrix(
-          GCP_SA_KEY_JSON,
-          GCP_PROJECT_ID,
-          testMatrixId,
-          (state) => console.log(`[FTL] ${msg.runId} matrix state: ${state}`)
+        console.log(`[FTL] Created test matrix ${testMatrixId} for run ${msg.runId} \u2014 polling deferred to timeoutHandler`);
+        await dynamo.send(
+          new import_client_dynamodb.UpdateItemCommand({
+            TableName: TABLE_NAME,
+            Key: { runId: { S: msg.runId } },
+            UpdateExpression: "SET #st = :st, testMatrixId = :tm, ftlBranch = :br, ftlTestSuite = :ts, ftlS3Prefix = :sp, ftlHeadCommit = :hc",
+            ExpressionAttributeNames: { "#st": "status" },
+            ExpressionAttributeValues: {
+              ":st": { S: "testing" },
+              ":tm": { S: testMatrixId },
+              ":br": { S: msg.branch },
+              ":ts": { S: msg.testSuite ?? "default" },
+              ":sp": { S: msg.s3Prefix ?? "" },
+              ":hc": { S: msg.headCommit ?? "" }
+            }
+          })
         );
-        const ftlResultsJson = JSON.stringify({ testMatrixId, ...ftlResult }, null, 2);
+      } catch (err) {
+        console.error(`[FTL] Error starting FTL for run ${msg.runId}:`, err);
+        const errorResult = JSON.stringify({
+          state: "ERROR",
+          passed: false,
+          details: `Lambda FTL start error: ${err instanceof Error ? err.message : String(err)}`
+        }, null, 2);
         await s3.send(
           new import_client_s3.PutObjectCommand({
             Bucket: S3_BUCKET2,
             Key: `runs/${msg.runId}/ftl-results.json`,
-            Body: ftlResultsJson,
+            Body: errorResult,
             ContentType: "application/json"
           })
-        );
-        try {
-          const gcsPrefix = `results/${msg.runId}/`;
-          const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
-          const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml)$/;
-          const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
-          console.log(`[FTL] Downloading ${artifacts.length} artifacts from GCS (of ${objects.length} total objects)`);
-          for (const objName of artifacts) {
-            try {
-              const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
-              const relPath = objName.replace(gcsPrefix, "");
-              await s3.send(new import_client_s3.PutObjectCommand({
-                Bucket: S3_BUCKET2,
-                Key: `runs/${msg.runId}/ftl-artifacts/${relPath}`,
-                Body: buf
-              }));
-              console.log(`[FTL] Uploaded artifact: ftl-artifacts/${relPath} (${buf.length} bytes)`);
-            } catch (dlErr) {
-              console.warn(`[FTL] Failed to download/upload artifact ${objName}:`, dlErr);
-            }
-          }
-        } catch (artifactErr) {
-          console.warn("[FTL] Failed to download FTL artifacts (non-fatal):", artifactErr);
-        }
-        const ftlStatus = ftlResult.passed ? "passed" : "failed";
-        await sendTelegramNotification({
-          runId: msg.runId,
-          branch: msg.branch,
-          testSuite: msg.testSuite,
-          status: `Firebase Test Lab ${ftlStatus}: ${ftlResult.details}`,
-          durationSeconds: 0,
-          s3Prefix: msg.s3Prefix ?? ""
+        ).catch(() => {
         });
         await dynamo.send(
           new import_client_dynamodb.UpdateItemCommand({
@@ -876,40 +955,57 @@ async function resultsHandler(event) {
             UpdateExpression: "SET #st = :st, finishedAt = :fa",
             ExpressionAttributeNames: { "#st": "status" },
             ExpressionAttributeValues: {
-              ":st": { S: ftlStatus },
+              ":st": { S: "ftl-error" },
               ":fa": { S: (/* @__PURE__ */ new Date()).toISOString() }
             }
-          })
-        );
-      } catch (err) {
-        console.error(`[FTL] Error processing ftl-trigger for run ${msg.runId}:`, err);
-        await dynamo.send(
-          new import_client_dynamodb.UpdateItemCommand({
-            TableName: TABLE_NAME,
-            Key: { runId: { S: msg.runId } },
-            UpdateExpression: "SET #st = :st",
-            ExpressionAttributeNames: { "#st": "status" },
-            ExpressionAttributeValues: { ":st": { S: "ftl-error" } }
           })
         ).catch(() => {
         });
       }
       continue;
     }
+    const updateExprParts = [
+      "#st = :st",
+      "finishedAt = :fa",
+      "durationSeconds = :ds",
+      "s3Prefix = :sp"
+    ];
+    const updateExprValues = {
+      ":st": { S: msg.status },
+      ":fa": { S: msg.finishedAt },
+      ":ds": { S: String(msg.durationSeconds) },
+      ":sp": { S: msg.s3Prefix }
+    };
+    if (msg.aiTestsBranch) {
+      updateExprParts.push("aiTestsBranch = :atb");
+      updateExprValues[":atb"] = { S: msg.aiTestsBranch };
+    }
+    if (msg.aiTestsMrUrl) {
+      updateExprParts.push("aiTestsMrUrl = :atm");
+      updateExprValues[":atm"] = { S: msg.aiTestsMrUrl };
+    }
     await dynamo.send(
       new import_client_dynamodb.UpdateItemCommand({
         TableName: TABLE_NAME,
         Key: { runId: { S: msg.runId } },
-        UpdateExpression: "SET #st = :st, finishedAt = :fa, durationSeconds = :ds, s3Prefix = :sp",
+        UpdateExpression: "SET " + updateExprParts.join(", "),
         ExpressionAttributeNames: { "#st": "status" },
-        ExpressionAttributeValues: {
-          ":st": { S: msg.status },
-          ":fa": { S: msg.finishedAt },
-          ":ds": { S: String(msg.durationSeconds) },
-          ":sp": { S: msg.s3Prefix }
-        }
+        ExpressionAttributeValues: updateExprValues
       })
     );
+    if (msg.headCommit) {
+      await dynamo.send(
+        new import_client_dynamodb.PutItemCommand({
+          TableName: TABLE_NAME,
+          Item: {
+            runId: { S: `lastCommit#${msg.branch}` },
+            headCommit: { S: msg.headCommit },
+            updatedAt: { S: (/* @__PURE__ */ new Date()).toISOString() },
+            lastRunId: { S: msg.runId }
+          }
+        })
+      );
+    }
     await Promise.allSettled([
       sendTelegramNotification({
         runId: msg.runId,
@@ -917,7 +1013,9 @@ async function resultsHandler(event) {
         testSuite: msg.testSuite,
         status: msg.status,
         durationSeconds: msg.durationSeconds,
-        s3Prefix: msg.s3Prefix
+        s3Prefix: msg.s3Prefix,
+        aiTestsBranch: msg.aiTestsBranch,
+        aiTestsMrUrl: msg.aiTestsMrUrl
       }),
       sendGitLabComment({
         runId: msg.runId,
@@ -932,16 +1030,19 @@ async function resultsHandler(event) {
 }
 var TIMEOUT_MINUTES = 90;
 async function timeoutHandler(_event) {
+  await pollFtlRuns();
   const cutoff = new Date(
     Date.now() - TIMEOUT_MINUTES * 60 * 1e3
   ).toISOString();
   const scan = await dynamo.send(
     new import_client_dynamodb.ScanCommand({
       TableName: TABLE_NAME,
-      FilterExpression: "#st = :launching AND startedAt < :cutoff",
+      FilterExpression: "#st IN (:launching, :running, :testing) AND startedAt < :cutoff",
       ExpressionAttributeNames: { "#st": "status" },
       ExpressionAttributeValues: {
         ":launching": { S: "launching" },
+        ":running": { S: "running" },
+        ":testing": { S: "testing" },
         ":cutoff": { S: cutoff }
       }
     })
@@ -972,6 +1073,145 @@ async function timeoutHandler(_event) {
   }
   await sendTimeoutAlert({ runIds, instanceIds });
   console.log(`Timed out ${staleItems.length} stale run(s)`);
+}
+async function pollFtlRuns() {
+  const scan = await dynamo.send(
+    new import_client_dynamodb.ScanCommand({
+      TableName: TABLE_NAME,
+      FilterExpression: "#st = :testing AND attribute_exists(testMatrixId)",
+      ExpressionAttributeNames: { "#st": "status" },
+      ExpressionAttributeValues: { ":testing": { S: "testing" } }
+    })
+  );
+  for (const item of scan.Items ?? []) {
+    const runId = item.runId?.S;
+    const testMatrixId = item.testMatrixId?.S;
+    if (!runId || !testMatrixId)
+      continue;
+    try {
+      const matrix = await getTestMatrix(GCP_SA_KEY_JSON, GCP_PROJECT_ID, testMatrixId);
+      const state = matrix.state;
+      console.log(`[FTL-POLL] Run ${runId} matrix ${testMatrixId}: ${state}`);
+      if (state !== "FINISHED" && state !== "ERROR" && state !== "INVALID" && state !== "UNSUPPORTED_ENVIRONMENT") {
+        continue;
+      }
+      const passed = matrix.outcomeSummary === "SUCCESS";
+      const details = matrix.testExecutions?.map((e) => {
+        const msgs = e.testDetails?.progressMessages || [];
+        const lastMsg = msgs[msgs.length - 1] || "";
+        return `${e.state}/${e.outcome?.summary || matrix.outcomeSummary || "unknown"}: ${e.testDetails?.errorMessage || lastMsg || "ok"}`;
+      }).join("; ") ?? state;
+      console.log(`[FTL-POLL] Run ${runId} finished: passed=${passed} details=${details}`);
+      const ftlResultsJson = JSON.stringify({ testMatrixId, state, passed, details }, null, 2);
+      await s3.send(
+        new import_client_s3.PutObjectCommand({
+          Bucket: S3_BUCKET2,
+          Key: `runs/${runId}/ftl-results.json`,
+          Body: ftlResultsJson,
+          ContentType: "application/json"
+        })
+      );
+      const branch = item.ftlBranch?.S ?? "";
+      const testSuite = item.ftlTestSuite?.S ?? "default";
+      const headCommit = item.ftlHeadCommit?.S ?? "";
+      try {
+        const gcsPrefix = `results/${runId}/`;
+        const objects = await listGcsObjects(GCP_SA_KEY_JSON, GCS_BUCKET, gcsPrefix);
+        const ARTIFACT_PATTERNS = /\/(logcat|instrumentation\.results|test_result_\d+\.xml|test_cases\/.*\.xml|video\.mp4)$/;
+        const artifacts = objects.filter((name) => ARTIFACT_PATTERNS.test(name));
+        console.log(`[FTL-POLL] Downloading ${artifacts.length} artifacts from GCS`);
+        const videoArtifacts = artifacts.filter((n) => n.endsWith("video.mp4"));
+        const otherArtifacts = artifacts.filter((n) => !n.endsWith("video.mp4"));
+        const sortedArtifacts = [...videoArtifacts, ...otherArtifacts];
+        let videoBuffer = null;
+        let videoS3Key = null;
+        for (const objName of sortedArtifacts) {
+          try {
+            console.log(`[FTL-POLL] Downloading ${objName.replace(gcsPrefix, "")}...`);
+            const buf = await downloadGcsObject(GCP_SA_KEY_JSON, GCS_BUCKET, objName);
+            console.log(`[FTL-POLL] Downloaded ${objName.replace(gcsPrefix, "")} (${(buf.length / 1024 / 1024).toFixed(1)}MB)`);
+            const relPath = objName.replace(gcsPrefix, "");
+            const s3Key = `runs/${runId}/ftl-artifacts/${relPath}`;
+            await s3.send(new import_client_s3.PutObjectCommand({
+              Bucket: S3_BUCKET2,
+              Key: s3Key,
+              Body: buf
+            }));
+            if (objName.endsWith("video.mp4")) {
+              videoBuffer = buf;
+              videoS3Key = s3Key;
+            }
+          } catch (dlErr) {
+            console.warn(`[FTL-POLL] Failed to download artifact ${objName}:`, dlErr);
+          }
+        }
+        if (videoBuffer && videoS3Key) {
+          const emoji = passed ? "\u2705" : "\u274C";
+          const caption = [
+            `${emoji} *FTL Test Recording*`,
+            `*Branch:* ${branch} | *Suite:* ${testSuite}`,
+            `*Run ID:* \`${runId}\``
+          ].join("\n");
+          const MAX_TELEGRAM_SIZE = 49 * 1024 * 1024;
+          if (videoBuffer.length <= MAX_TELEGRAM_SIZE) {
+            await sendTelegramVideo(videoBuffer, caption);
+          } else {
+            console.log(`[FTL-POLL] Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(1)}MB), sending presigned URL`);
+            const videoUrl = await (0, import_s3_request_presigner.getSignedUrl)(
+              s3,
+              new import_client_s3.GetObjectCommand({ Bucket: S3_BUCKET2, Key: videoS3Key }),
+              { expiresIn: 7 * 24 * 3600 }
+            );
+            const text = [
+              caption,
+              "",
+              `\u{1F4CE} Video too large for Telegram (${(videoBuffer.length / 1024 / 1024).toFixed(0)}MB)`,
+              `[Download Recording](${videoUrl})`
+            ].join("\n");
+            await sendTelegramMessage(text);
+          }
+        }
+      } catch (artifactErr) {
+        console.warn("[FTL-POLL] Failed to download FTL artifacts (non-fatal):", artifactErr);
+      }
+      const ftlStatus = passed ? "passed" : "failed";
+      await sendTelegramNotification({
+        runId,
+        branch,
+        testSuite,
+        status: `Firebase Test Lab ${ftlStatus}: ${details}`,
+        durationSeconds: 0,
+        s3Prefix: item.ftlS3Prefix?.S ?? ""
+      });
+      await dynamo.send(
+        new import_client_dynamodb.UpdateItemCommand({
+          TableName: TABLE_NAME,
+          Key: { runId: { S: runId } },
+          UpdateExpression: "SET #st = :st, finishedAt = :fa",
+          ExpressionAttributeNames: { "#st": "status" },
+          ExpressionAttributeValues: {
+            ":st": { S: ftlStatus },
+            ":fa": { S: (/* @__PURE__ */ new Date()).toISOString() }
+          }
+        })
+      );
+      if (headCommit) {
+        await dynamo.send(
+          new import_client_dynamodb.PutItemCommand({
+            TableName: TABLE_NAME,
+            Item: {
+              runId: { S: `lastCommit#${branch}` },
+              headCommit: { S: headCommit },
+              updatedAt: { S: (/* @__PURE__ */ new Date()).toISOString() },
+              lastRunId: { S: runId }
+            }
+          })
+        );
+      }
+    } catch (err) {
+      console.error(`[FTL-POLL] Error checking run ${runId}:`, err);
+    }
+  }
 }
 async function handler(event) {
   const routeKey = event.routeKey ?? `${event.requestContext?.http?.method} ${event.requestContext?.http?.path}`;

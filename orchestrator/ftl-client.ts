@@ -170,7 +170,7 @@ export async function createTestMatrix(
       androidInstrumentationTest: {
         appApk: { gcsPath: opts.appApkGcs },
         testApk: { gcsPath: opts.testApkGcs },
-        orchestratorOption: "DO_NOT_USE_ORCHESTRATOR",
+        orchestratorOption: "USE_ORCHESTRATOR",
       },
       testTimeout: opts.timeout || "1800s",
       disableVideoRecording: false,
@@ -214,19 +214,26 @@ export async function getTestMatrix(
   return JSON.parse(resp);
 }
 
-// Wait for test matrix to complete (poll every 30s, max 30 min)
+// Wait for test matrix to complete using a time-based deadline.
+// Lambda max timeout is 900s — we reserve 120s for APK transfer + artifact download,
+// leaving up to ~780s (13 min) for polling.
 export async function waitForTestMatrix(
   saKeyJson: string,
   projectId: string,
   testMatrixId: string,
   onProgress?: (state: string) => void,
 ): Promise<{ state: string; passed: boolean; details: string }> {
-  const MAX_POLLS = 60; // 30s * 60 = 30 min
-  for (let i = 0; i < MAX_POLLS; i++) {
+  const POLL_INTERVAL_MS = 20_000;       // 20s between polls
+  const DEADLINE_MS = 780_000;           // 13 min max polling time
+  const startTime = Date.now();
+  for (let i = 0; ; i++) {
+    const elapsed = Date.now() - startTime;
+    if (elapsed >= DEADLINE_MS) break;
+
     const matrix = await getTestMatrix(saKeyJson, projectId, testMatrixId);
     const state = matrix.state;
 
-    if (onProgress) onProgress(state);
+    if (onProgress) onProgress(`${state} (poll ${i + 1}, ${Math.round(elapsed / 1000)}s/${DEADLINE_MS / 1000}s)`);
 
     if (state === "FINISHED" || state === "ERROR" || state === "INVALID" || state === "UNSUPPORTED_ENVIRONMENT") {
       // Log full response for debugging
@@ -244,8 +251,9 @@ export async function waitForTestMatrix(
       return { state, passed, details };
     }
 
-    await new Promise((r) => setTimeout(r, 30_000));
+    await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
   }
 
-  return { state: "TIMEOUT", passed: false, details: "Polling timeout after 30 min" };
+  const totalSec = Math.round((Date.now() - startTime) / 1000);
+  return { state: "TIMEOUT", passed: false, details: `Polling timeout after ${totalSec}s (Lambda limit)` };
 }

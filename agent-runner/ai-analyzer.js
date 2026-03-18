@@ -132,22 +132,30 @@ function writeOutput(data) {
 
 async function cmdCollectContext() {
   const MAIN_BRANCH = process.env.MAIN_BRANCH || "main";
+  const LAST_AI_COMMIT = process.env.LAST_AI_COMMIT || "";
 
-  // Git diff vs main branch (exclude lock files)
+  // Current HEAD SHA — will be stored to avoid re-analyzing same commits
+  const headCommit = runCmd("git", ["rev-parse", "HEAD"])?.trim() || "";
+
+  // Use last analyzed commit as baseline if available, otherwise fall back to main branch
+  const baseline = LAST_AI_COMMIT || `origin/${MAIN_BRANCH}`;
+  console.log(`[ai-analyzer] Diff baseline: ${baseline}${LAST_AI_COMMIT ? " (from last run)" : " (main branch)"}`);
+
+  // Git diff vs baseline (exclude lock files)
   const diff = runCmd("git", [
-    "diff", `origin/${MAIN_BRANCH}...HEAD`,
+    "diff", `${baseline}...HEAD`,
     "--", ".", ":(exclude)*.lock", ":(exclude)pubspec.lock",
   ]);
 
-  // Recent commit messages on this branch vs main
+  // Recent commit messages since baseline
   const commits = runCmd("git", [
-    "log", `origin/${MAIN_BRANCH}..HEAD`,
+    "log", `${baseline}..HEAD`,
     "--oneline", "--no-merges",
   ]);
 
   // Changed files list
   const changedFilesRaw = runCmd("git", [
-    "diff", "--name-only", `origin/${MAIN_BRANCH}...HEAD`,
+    "diff", "--name-only", `${baseline}...HEAD`,
   ]);
 
   // Claude Code project context (.claude/CLAUDE.md)
@@ -159,6 +167,9 @@ async function cmdCollectContext() {
   const context = {
     collectedAt: new Date().toISOString(),
     mainBranch: MAIN_BRANCH,
+    headCommit,
+    diffBaseline: baseline,
+    lastAiCommit: LAST_AI_COMMIT || null,
     repoDir: REPO_DIR,
     git: {
       commits: commits || "(no commits)",
