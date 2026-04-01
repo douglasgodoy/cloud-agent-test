@@ -1,24 +1,49 @@
 # Cloud Agent
 
-Generic E2E test runner on AWS EC2. Dispatches ephemeral `c5.xlarge` instances that clone any repo, execute tests defined in `.cloud-agent.yml`, upload artifacts to S3, and self-terminate.
+Generic E2E test runner on AWS EC2 with Firebase Test Lab integration and AI-powered analysis. Dispatches ephemeral `c5.xlarge` instances that clone any repo, execute tests defined in `.cloud-agent.yml`, upload artifacts to S3, and self-terminate.
 
 ## Architecture
 
 ```
-GitLab CI / Telegram / CLI
+GitLab CI / Telegram Bot / CLI
+        │
+        ▼  POST /agents/run
+  API Gateway (HTTP API v2)
         │
         ▼
-  Lambda Orchestrator  ──► DynamoDB (run state)
+  Lambda Orchestrator (handler)
+        ├── writes run → DynamoDB (cloud-agent-runs)
+        ├── launches EC2 c5.xlarge via Launch Template
+        └── sends Telegram notification
         │
         ▼
-  EC2 Instance (c5.xlarge, Ubuntu 22.04)
-        │
-        ├── clone repo
-        ├── read .cloud-agent.yml
-        ├── run setup + tests (with screen recording)
-        ├── upload artifacts → S3
-        └── send result → SQS → Lambda → Telegram / GitLab MR
+  EC2 Instance (cloud-init → agent-runner-ftl.sh)
+        ├── clone repo, read .cloud-agent.yml
+        ├── build Flutter APKs (app + test)
+        ├── send ftl-trigger → SQS ──► Lambda (resultsHandler)
+        │       └── uploads APKs to GCS, creates FTL test matrix
+        ├── poll S3 for ftl-results.json
+        ├── run AI analyzer → report.md + generated tests
+        ├── push AI-generated tests → GitLab MR
+        └── send result → SQS ──► Lambda (resultsHandler)
+                └── updates DynamoDB, notifies Telegram + GitLab MR
+
+  EventBridge (every 5 min) ──► Lambda (timeoutHandler)
+        ├── polls FTL matrix status via GCP Testing API
+        ├── downloads GCS artifacts → mirrors to S3
+        ├── sends Telegram video notification
+        └── times out stale runs (>90 min)
 ```
+
+## Features
+
+- **Ephemeral EC2 instances** — fresh environment per run, no cross-contamination
+- **Firebase Test Lab** — Android instrumented tests on real devices via GCP
+- **AI analysis** — smart suite selection, post-test failure analysis, auto-generated Dart integration tests (Claude, Gemini, or OpenAI)
+- **Telegram bot** — trigger runs and receive results via `/test [branch] [suite]`
+- **GitLab integration** — MR comments with results, auto-opened MRs for AI-generated tests
+- **CLI** — dispatch runs from terminal or CI pipelines
+- **Video recording** — screen capture of test execution uploaded to S3
 
 ## AWS Resources
 
@@ -51,7 +76,33 @@ suites:
     npm test -- --grep "login"
 ```
 
-See `.cloud-agent.yml.example` for full reference.
+### AI Configuration (optional)
+
+```yaml
+ai:
+  enabled: true
+  provider: claude            # claude | gemini | openai
+  model: claude-sonnet-4-6
+
+  context_sources:
+    git_diff: true
+    git_commits: true
+    claude_artifacts: true
+
+  smart_selection:
+    enabled: true
+    fallback: all
+
+  generate_tests:
+    enabled: true
+    output_dir: integration_test/ai_generated
+    flavor: dev
+
+  report:
+    enabled: true
+```
+
+See [`.cloud-agent.yml.example`](.cloud-agent.yml.example) for full reference.
 
 ## API
 
@@ -64,14 +115,12 @@ curl -X POST https://zsdw5rbfc5.execute-api.us-east-1.amazonaws.com/agents/run \
   -d '{"branch": "develop", "test_suite": "login"}'
 ```
 
-**Body fields:**
-
 | Field | Required | Description |
 |---|---|---|
-| `branch` | ✅ | Git branch to test |
-| `test_suite` | ❌ | Suite name from `.cloud-agent.yml` (default: `all`) |
-| `repo_url` | ❌ | Override repo URL (uses `REPO_URL` Lambda env var by default) |
-| `ami_id` | ❌ | Override AMI (uses launch template default) |
+| `branch` | Yes | Git branch to test |
+| `test_suite` | No | Suite name from `.cloud-agent.yml` (default: `all`) |
+| `repo_url` | No | Override repo URL (uses `REPO_URL` Lambda env var by default) |
+| `ami_id` | No | Override AMI (uses launch template default) |
 
 **Response:**
 ```json
@@ -80,24 +129,7 @@ curl -X POST https://zsdw5rbfc5.execute-api.us-east-1.amazonaws.com/agents/run \
 
 ### GET /agents/{runId}
 
-```bash
-curl https://zsdw5rbfc5.execute-api.us-east-1.amazonaws.com/agents/9ad23052-...
-```
-
-**Response:**
-```json
-{
-  "runId": "9ad23052-...",
-  "status": "completed",
-  "branch": "develop",
-  "testSuite": "login",
-  "instanceId": "i-0abc123",
-  "startedAt": "2026-03-09T20:26:50.774Z",
-  "finishedAt": "2026-03-09T20:44:12.000Z",
-  "durationSeconds": "1041",
-  "s3Prefix": "s3://confianca-test-artifacts/9ad23052-.../"
-}
-```
+Returns run status and metadata.
 
 **Status values:** `launching` → `completed` | `failed` | `timeout`
 
@@ -127,9 +159,10 @@ Bot: [@lex_tech_lab_bot](https://t.me/lex_tech_lab_bot)
 
 Command: `/test [branch] [suite]`
 
-Examples:
-- `/test develop` — runs default suite on `develop`
-- `/test feature/my-feature login` — runs `login` suite
+| Example | Effect |
+|---|---|
+| `/test develop` | Runs default suite on `develop` |
+| `/test feature/my-feature login` | Runs `login` suite on feature branch |
 
 ## GitLab CI
 
@@ -144,9 +177,76 @@ e2e-cloud:
   when: manual
 ```
 
-## Lambda Environment Variables
+## Directory Structure
 
-### Orchestrator Lambda (`confianca-orchestrator`)
+```
+.
+├── orchestrator/              # Lambda functions (TypeScript)
+│   ├── handler.ts             # Main handler: API routes, SQS consumer, timeout checker
+│   ├── telegram.ts            # Telegram bot webhook handler
+│   ├── notifications.ts       # Telegram & GitLab MR notification helpers
+│   ├── ftl-client.ts          # GCP JWT auth + Firebase Test Lab API client
+│   ├── package.json
+│   └── tsconfig.json
+├── agent-runner/              # Scripts that run on EC2 instances
+│   ├── agent-runner.sh        # Generic test runner
+│   ├── agent-runner-ftl.sh    # FTL path: build APKs, trigger FTL, run AI analysis
+│   ├── ai-analyzer.js         # Zero-dependency AI analysis tool (Claude/Gemini/OpenAI)
+│   ├── setup-android.sh       # Android SDK + emulator setup
+│   ├── bootstrap-android.sh   # AMI bootstrap for Android environment
+│   └── prompts/               # LLM prompt templates for AI analyzer
+├── cli/
+│   └── run-agent.sh           # CLI tool to dispatch agent runs
+├── scripts/                   # Ops scripts
+│   ├── deploy-lambda-ftl.sh   # Build and deploy Lambda zip
+│   ├── upload-bootstrap.sh    # Upload agent-runner scripts to S3
+│   ├── build-android-ami.sh   # Build Android AMI from base Ubuntu
+│   └── setup-firebase-testlab.sh
+├── docs/
+│   └── plans/                 # Architecture and design decision documents
+└── .cloud-agent.yml.example   # Config file reference for consumer repos
+```
+
+## Lambda Handlers
+
+All handlers are bundled into a single zip deployed to `confianca-orchestrator`:
+
+| Export | Trigger | Role |
+|---|---|---|
+| `handler` | API Gateway HTTP v2 | API routes (`/agents/run`, `/agents/{runId}`, `/agents/{runId}/artifacts`) |
+| `resultsHandler` | SQS (`cloud-agent-results`) | Processes EC2 results and FTL trigger messages |
+| `timeoutHandler` | EventBridge (every 5 min) | Polls FTL status, downloads artifacts, times out stale runs |
+| `telegramHandler` | API Gateway (webhook) | Handles Telegram bot `/test` commands |
+
+## Deploying
+
+### Lambda
+
+```bash
+cd orchestrator
+npm install && npm run build
+zip -j dist/orchestrator.zip dist/handler.js
+aws lambda update-function-code \
+  --function-name confianca-orchestrator \
+  --zip-file fileb://dist/orchestrator.zip \
+  --region us-east-1
+```
+
+Or use the deploy script:
+
+```bash
+./scripts/deploy-lambda-ftl.sh
+```
+
+### Agent Runner (bootstrap)
+
+```bash
+./scripts/upload-bootstrap.sh
+```
+
+## Environment Variables
+
+### Orchestrator Lambda
 
 | Variable | Description |
 |---|---|
@@ -157,60 +257,20 @@ e2e-cloud:
 | `AGENT_API_TOKEN` | Bearer token for API auth |
 | `RESULT_QUEUE_URL` | SQS queue URL for results |
 | `REPO_URL` | Default repo URL (HTTPS with deploy token) |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token |
+| `TELEGRAM_CHAT_ID` | Telegram chat ID for notifications |
+| `GITLAB_API_URL` | GitLab API base URL |
+| `GITLAB_API_TOKEN` | GitLab API token for MR comments |
+| `GITLAB_PROJECT_ID` | GitLab project ID |
+| `GIT_PUSH_TOKEN` | Token for pushing AI-generated tests |
 
-### Results Lambda (`confianca-results-handler`)
+### AI / Firebase Test Lab
 
 | Variable | Description |
 |---|---|
-| `TABLE_NAME` | DynamoDB table name |
-| `TELEGRAM_BOT_TOKEN` | Telegram Bot API token |
-| `TELEGRAM_CHAT_ID` | Telegram chat ID for report delivery |
-| `GITLAB_API_URL` | GitLab API base URL |
-| `GITLAB_API_TOKEN` | GitLab API token |
-| `GITLAB_PROJECT_ID` | GitLab project ID |
-| `S3_BUCKET` | S3 bucket for artifact URLs |
-
-## Directory Structure
-
-```
-.
-├── agent-runner/
-│   └── agent-runner.sh        # Script that runs on EC2 instances
-│                               # Also lives at s3://confianca-test-artifacts/bootstrap/
-├── orchestrator/
-│   ├── handler.ts             # Lambda: API routes + SQS consumer + timeout checker
-│   ├── notifications.ts       # Telegram & GitLab notifications
-│   ├── telegram.ts            # Telegram bot webhook handler
-│   ├── package.json
-│   └── tsconfig.json
-├── cli/
-│   └── run-agent.sh           # CLI tool to dispatch agents
-└── .cloud-agent.yml.example   # Config file reference for repos
-```
-
-## Deploying Lambda Updates
-
-```bash
-cd orchestrator
-npm install
-npm run build            # compiles to dist/handler.js
-
-# Bundle
-zip -j dist/orchestrator.zip dist/handler.js
-
-# Deploy
-aws lambda update-function-code \
-  --function-name confianca-orchestrator \
-  --zip-file fileb://dist/orchestrator.zip \
-  --region us-east-1
-```
-
-## Updating agent-runner.sh
-
-The bootstrap script is stored in S3. Update it with:
-
-```bash
-aws s3 cp agent-runner/agent-runner.sh \
-  s3://confianca-test-artifacts/bootstrap/agent-runner.sh \
-  --region us-east-1
-```
+| `AI_PROVIDER` | LLM provider (`claude`, `gemini`, `openai`) |
+| `AI_MODEL` | Model identifier (e.g., `claude-sonnet-4-6`) |
+| `AI_API_KEY` | API key for the chosen AI provider |
+| `GCP_SA_KEY_JSON` | Base64-encoded GCP service account JSON |
+| `GCP_PROJECT_ID` | GCP project ID for Firebase Test Lab |
+| `GCS_BUCKET` | GCS bucket for APK uploads and FTL artifacts |
